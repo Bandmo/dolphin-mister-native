@@ -1,0 +1,10 @@
+# Built files go in GitHub Releases, not in git
+sdcard/dolphin/dolphin-mister
+sdcard/dolphin/padfeed
+sdcard/dolphin/Sys/
+sdcard/dolphin/user/
+*.iso
+*.rvz
+*.gcz
+*.ciso
+*.gcm
