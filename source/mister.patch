@@ -4065,7 +4065,7 @@ index 2c596be..b5c9378 100644
  }
  
 diff --git a/Source/Core/VideoBackends/Software/EfbCopy.cpp b/Source/Core/VideoBackends/Software/EfbCopy.cpp
-index a4e9d43..03063f6 100644
+index a4e9d43..acb0add 100644
 --- a/Source/Core/VideoBackends/Software/EfbCopy.cpp
 +++ b/Source/Core/VideoBackends/Software/EfbCopy.cpp
 @@ -4,8 +4,10 @@
@@ -4102,7 +4102,7 @@ index a4e9d43..03063f6 100644
  void ClearEfb()
  {
    u32 clearColor = (bpmem.clearcolorAR & 0xff) << 24 | bpmem.clearcolorGB << 8 |
-@@ -23,12 +41,50 @@ void ClearEfb()
+@@ -23,12 +41,55 @@ void ClearEfb()
    int right = std::min(left + bpmem.copyTexSrcWH.x, EFB_WIDTH - 1);
    int bottom = std::min(top + bpmem.copyTexSrcWH.y, EFB_HEIGHT - 1);
  
@@ -4112,6 +4112,11 @@ index a4e9d43..03063f6 100644
 +  // When whole pixels are replaced every line is the same, so draw one and copy it.
 +  const bool rgba6 = bpmem.zcontrol.pixel_format == PixelFormat::RGBA6_Z24;
 +  const bool copy_color = bpmem.blendmode.color_update && (bpmem.blendmode.alpha_update || !rgba6);
++  if (Rasterizer::FpgaClear(left, right + 1, top, bottom + 1, clearColor, bpmem.clearZValue, copy_color,
++                            bpmem.zmode.update_enable))
++  {
++    return;
++  }
 +  if (!rgba6 && copy_color && Rasterizer::HasBackground())
 +  {
 +    const bool clear_depth = bpmem.zmode.update_enable != 0;
@@ -4156,12 +4161,520 @@ index a4e9d43..03063f6 100644
      }
    }
  }
+diff --git a/Source/Core/VideoBackends/Software/FastFpga.inl b/Source/Core/VideoBackends/Software/FastFpga.inl
+new file mode 100644
+index 0000000..fdd4b50
+--- /dev/null
++++ b/Source/Core/VideoBackends/Software/FastFpga.inl
+@@ -0,0 +1,502 @@
++// Drawing on the MiSTer's FPGA (the GCDraw core). Set DOLPHIN_FPGA=1 with the core loaded.
++// Every triangle and EFB clear goes to the FPGA as a record in a draw list; the EFB lives in
++// shared memory and comes back to the ARM only when Dolphin needs to read it.
++// Included at the end of FastRaster.inl, inside namespace Fast.
++
++#include <fcntl.h>
++#include <linux/fb.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++namespace Fpga
++{
++// Shared memory. The framebuffer device maps its memory write-combined, which is several times
++// faster for the ARM than /dev/mem; the FPGA reaches both.
++constexpr u32 CTRL_PHYS = 0x30000000;
++constexpr u32 DEPTH_OFF = 0x100000;  // in the /dev/mem area
++constexpr u32 MEM_SIZE = 0x400000;
++constexpr u32 LIST_OFF = 0x140000;   // in the framebuffer area: picture 0..0x12c000 first
++constexpr u32 LIST_TRIS = 512;
++constexpr u32 NUM_LISTS = 4;
++constexpr u32 EFB_OFF = 0x1c0000;
++constexpr u32 TEX_OFF = 0x320000;
++constexpr u32 STRIDE = EFB_WIDTH * 4;
++constexpr u32 TILES_X = EFB_WIDTH / 32, TILES_Y = (EFB_HEIGHT + 31) / 32;
++
++struct Record
++{
++  s64 w[32];
++};
++
++static bool s_on = false;
++static bool s_tried = false;
++static volatile u64* s_ctrl;
++static u8* s_mem;    // /dev/mem area
++static u8* s_fb;     // framebuffer area
++static u32 s_fb_phys, s_fb_size;
++static u32 s_list = 0, s_count = 0;
++static u32 s_seq = 0;
++static bool s_busy = false;
++static s32 s_dirty_top = EFB_HEIGHT, s_dirty_bottom = -1;  // rows the FPGA changed since the ARM looked
++static u64 s_lists = 0, s_tris = 0, s_wait_us = 0, s_down_us = 0, s_fpga_cycles = 0, s_syncs = 0, s_pics = 0;
++// A clear of the whole EFB that starts a list is done by the core's tile fill instead of as a box.
++static bool s_pend_clear = false;
++static u32 s_pend_rgba = 0, s_pend_z = 0, s_pend_color = 0;
++static bool s_force_box = false;
++static u64 s_k[4] = {}, s_px = 0, s_box = 0, s_area = 0;
++
++static bool Init()
++{
++  s_tried = true;
++  if (!std::getenv("DOLPHIN_FPGA"))
++    return false;
++  const int mfd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
++  const int ffd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
++  fb_fix_screeninfo fix{};
++  if (mfd < 0 || ffd < 0 || ioctl(ffd, FBIOGET_FSCREENINFO, &fix) < 0 || fix.smem_len < 0x7e0000)
++  {
++    std::fprintf(stderr, "FPGA: cannot open the shared memory\n");
++    return false;
++  }
++  void* m = mmap(nullptr, MEM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, CTRL_PHYS);
++  void* f = mmap(nullptr, fix.smem_len, PROT_READ | PROT_WRITE, MAP_SHARED, ffd, 0);
++  if (m == MAP_FAILED || f == MAP_FAILED)
++  {
++    std::fprintf(stderr, "FPGA: cannot map the shared memory\n");
++    return false;
++  }
++  s_mem = static_cast<u8*>(m);
++  s_ctrl = reinterpret_cast<volatile u64*>(s_mem);
++  s_fb = static_cast<u8*>(f);
++  s_fb_phys = u32(fix.smem_start);
++  s_fb_size = fix.smem_len;
++  // Is the core there? Its heartbeat moves.
++  const u32 beat = u32(s_ctrl[4] >> 32);
++  usleep(20000);
++  if (u32(s_ctrl[4] >> 32) == beat)
++  {
++    std::fprintf(stderr, "FPGA: the GCDraw core is not running\n");
++    return false;
++  }
++  s_seq = u32(s_ctrl[4]);
++  // Clear the EFB and depth buffer, and show the picture Dolphin draws into the framebuffer area.
++  std::memset(s_fb + EFB_OFF, 0, STRIDE * TILES_Y * 32);
++  for (u32 i = 0; i < EFB_WIDTH * TILES_Y * 32; ++i)
++    reinterpret_cast<volatile u32*>(s_mem + DEPTH_OFF)[i] = 0xffffff;
++  s_ctrl[10] = 640 | 480u << 16 | u64(2560) << 32;
++  s_ctrl[1] = s_fb_phys | 1ull << 32;
++  std::fprintf(stderr, "FPGA: drawing on the GCDraw core (shared memory at 0x%08x)\n", s_fb_phys);
++  return true;
++}
++
++static bool On()
++{
++  if (!s_tried)
++    s_on = Init();
++  return s_on;
++}
++
++static u32 Done()
++{
++  return u32(s_ctrl[4]);
++}
++
++static void WaitIdle()
++{
++  if (!s_busy)
++    return;
++  const auto start = std::chrono::steady_clock::now();
++  while (Done() != s_seq)
++  {
++    if (std::chrono::steady_clock::now() - start > std::chrono::seconds(2))
++    {
++      std::fprintf(stderr, "FPGA: no answer from the core, drawing stopped\n");
++      s_on = false;
++      break;
++    }
++  }
++  s_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(
++                   std::chrono::steady_clock::now() - start)
++                   .count();
++  s_fpga_cycles += u32(s_ctrl[8]);
++  s_px += s_ctrl[8] >> 32;
++  const u64 k = s_ctrl[11];
++  for (int i = 0; i < 4; ++i)
++    s_k[i] += (k >> (16 * i)) & 0xffff;
++  s_busy = false;
++}
++
++static void Stats()
++{
++  static auto last = std::chrono::steady_clock::now();
++  const auto now = std::chrono::steady_clock::now();
++  if (now - last > std::chrono::seconds(5))
++  {
++    std::fprintf(stderr,
++                 "FPGA: %llu lists, %llu triangles, %llu syncs, %llu pictures, FPGA busy %llu ms, "
++                 "ARM waited %llu ms, copied back %llu ms; FPGA drawing %llu ms, texture waits %llu ms, "
++                 "tile loads %llu ms, tile stores %llu ms; %llu k pixels written, %llu k in boxes, %llu k in triangles\n",
++                 (unsigned long long)s_lists, (unsigned long long)s_tris, (unsigned long long)s_syncs,
++                 (unsigned long long)s_pics, (unsigned long long)(s_fpga_cycles / 100000),
++                 (unsigned long long)(s_wait_us / 1000), (unsigned long long)(s_down_us / 1000),
++                 (unsigned long long)(s_k[0] * 256 / 100000), (unsigned long long)(s_k[1] * 256 / 100000),
++                 (unsigned long long)(s_k[2] * 256 / 100000), (unsigned long long)(s_k[3] * 256 / 100000),
++                 (unsigned long long)(s_px / 1000), (unsigned long long)(s_box / 1000),
++                 (unsigned long long)(s_area / 1000));
++    s_px = s_box = s_area = 0;
++    s_k[0] = s_k[1] = s_k[2] = s_k[3] = 0;
++    s_lists = s_tris = s_syncs = s_pics = s_fpga_cycles = s_wait_us = s_down_us = 0;
++    last = now;
++  }
++}
++
++static Record* ListBase(u32 list)
++{
++  return reinterpret_cast<Record*>(s_fb + LIST_OFF + list * LIST_TRIS * sizeof(Record));
++}
++
++static void Clear(s32 left, s32 right, s32 top, s32 bottom, u32 color, u32 depth, bool color_on,
++                  bool depth_on);
++static void Submit()
++{
++  if (s_count == 0 && s_pend_clear)
++  {
++    // Nothing drawn after the clear: send it as an ordinary box.
++    s_pend_clear = false;
++    s_force_box = true;
++    Clear(0, EFB_WIDTH, 0, EFB_HEIGHT, s_pend_color, s_pend_z, true, true);
++    s_force_box = false;
++  }
++  if (s_count == 0)
++    return;
++  WaitIdle();
++  const u32 list_phys = s_fb_phys + LIST_OFF + s_list * LIST_TRIS * sizeof(Record);
++  s_ctrl[5] = list_phys | u64(s_count) << 32;
++  s_ctrl[6] = (s_fb_phys + EFB_OFF) | u64(STRIDE) << 32 | u64(TILES_X) << 48 | u64(TILES_Y) << 56;
++  s_ctrl[7] = s_pend_rgba | u64(s_pend_z) << 32;
++  s_ctrl[9] = (CTRL_PHYS + DEPTH_OFF) | u64(!s_pend_clear) << 32 | 1ull << 33;
++  s_pend_clear = false;
++  s_ctrl[1] = s_fb_phys | 1ull << 32 | 1ull << 34;
++  __sync_synchronize();
++  s_ctrl[0] = ++s_seq;
++  s_busy = true;
++  ++s_lists;
++  s_list = (s_list + 1) % NUM_LISTS;
++  s_count = 0;
++}
++
++static Record& NewRecord(s32 top, s32 bottom)
++{
++  if (s_count == LIST_TRIS)
++    Submit();
++  s_dirty_top = std::min(s_dirty_top, top);
++  s_dirty_bottom = std::max(s_dirty_bottom, bottom);
++  ++s_tris;
++  return ListBase(s_list)[s_count++];
++}
++
++static u64 Pack(s64 lo, s64 hi)
++{
++  return u32(lo) | u64(u32(hi)) << 32;
++}
++
++static s64 Fix(double v, double scale)
++{
++  const double r = v * scale;
++  return r > 9.0e18 ? s64(9.0e18) : r < -9.0e18 ? s64(-9.0e18) : s64(r);
++}
++
++static u64 BoxWord(s32 x0, s32 y0, s32 x1, s32 y1, bool zen, u32 zfunc, bool zwrite, bool cwrite)
++{
++  return u64(x0) | u64(y0) << 12 | u64(x1) << 24 | u64(y1) << 36 | u64(zen) << 48 |
++         u64(zfunc & 7) << 49 | u64(zwrite) << 52 | u64(cwrite) << 53;
++}
++
++// ---------------------------------------------------------------- textures
++
++struct Uploaded
++{
++  u64 hash;
++  u32 addr[11];
++};
++static std::map<const Texture*, Uploaded> s_uploaded;
++static u32 s_tex_top = TEX_OFF;
++
++static u32 Upload(const Texture* tex, u32 level)
++{
++  auto it = s_uploaded.find(tex);
++  if (it == s_uploaded.end() || it->second.hash != tex->hash)
++  {
++    Uploaded u{};
++    u.hash = tex->hash;
++    it = s_uploaded.insert_or_assign(tex, u).first;
++  }
++  if (it->second.addr[level])
++    return it->second.addr[level];
++  const Texture::Level& l = tex->levels[level];
++  const u32 bytes = (u32(l.width) * u32(l.height) * 4 + 63) & ~63u;
++  if (s_tex_top + bytes > s_fb_size)
++  {
++    // Full: start again once nothing in flight uses the old textures.
++    Submit();
++    WaitIdle();
++    s_uploaded.clear();
++    s_tex_top = TEX_OFF;
++    it = s_uploaded.insert_or_assign(tex, Uploaded{tex->hash, {}}).first;
++    if (bytes > s_fb_size - TEX_OFF)
++      return 0;
++  }
++  const u32 off = s_tex_top;
++  s_tex_top += bytes;
++  const u32* src = tex->pixels.data() + l.offset;
++  for (s32 y = 0; y < l.height; ++y)
++    std::memcpy(s_fb + off + size_t(y) * l.width * 4, src + size_t(y) * l.stride, size_t(l.width) * 4);
++  it->second.addr[level] = s_fb_phys + off;
++  return s_fb_phys + off;
++}
++
++// ---------------------------------------------------------------- triangles
++
++static double PlaneAt(const Slope& s, s32 x, s32 y)
++{
++  return double(s.f0) + double(s.dfdx) * (double(s.xOff) + double(x - s.x0)) +
++         double(s.dfdy) * (double(s.yOff) + double(y - s.y0));
++}
++
++static void PlaneFix(const Slope& s, s32 bx, s32 by, double scale, s64* base, s64* dx, s64* dy)
++{
++  *base = Fix(PlaneAt(s, bx, by), scale);
++  *dx = Fix(s.dfdx, scale);
++  *dy = Fix(s.dfdy, scale);
++}
++
++static bool UsesRas(const TevStageCombiner::ColorCombiner& cc)
++{
++  for (const TevColorArg a : {TevColorArg(cc.a), TevColorArg(cc.b), TevColorArg(cc.c), TevColorArg(cc.d)})
++    if (a == TevColorArg::RasColor || a == TevColorArg::RasAlpha)
++      return true;
++  return false;
++}
++
++static void Triangle(s32 minx, s32 maxx, s32 miny, s32 maxy, const s32 (&c)[3], const s32 (&dx)[3],
++                     const s32 (&dy)[3], const OutputVertexData* v0, const OutputVertexData* v1,
++                     const OutputVertexData* v2, const Slope& zs, const Slope& ws,
++                     const Slope (&cs)[2][4], const Slope (&ts)[8][3])
++{
++  const s32 x0 = minx, y0 = miny, x1 = maxx - 1, y1 = maxy - 1;
++  Record& R = NewRecord(y0, y1);
++  s_box += u64(std::max(0, maxx - minx)) * u64(std::max(0, maxy - miny));
++  s_area += u64(std::abs((v1->screenPosition.x - v0->screenPosition.x) * (v2->screenPosition.y - v0->screenPosition.y) -
++                         (v2->screenPosition.x - v0->screenPosition.x) * (v1->screenPosition.y - v0->screenPosition.y)) / 2);
++  for (int e = 0; e < 3; ++e)
++  {
++    // Dolphin draws a pixel when c + dx * 16y - dy * 16x > 0.
++    R.w[2 * e] = s64(Pack(-16 * s64(dy[e]), 16 * s64(dx[e])));
++    R.w[2 * e + 1] = s64(c[e]) - 1;
++  }
++  const bool zen = bpmem.zmode.test_enable;
++  R.w[6] = s64(BoxWord(x0, y0, x1, y1, zen, u32(CompareMode(bpmem.zmode.func)), bpmem.zmode.update_enable,
++                       bpmem.blendmode.color_update));
++  PlaneFix(zs, x0, y0, 16777216.0, &R.w[7], &R.w[8], &R.w[9]);
++  // Colour channel 0 (Dolphin keeps A, B, G, R)
++  s64 cb[4], cdx[4], cdy[4];
++  for (int k = 0; k < 4; ++k)
++  {
++    if (bpmem.genMode.numcolchans > 0)
++      PlaneFix(cs[0][3 - k], x0, y0, 65536.0, &cb[k], &cdx[k], &cdy[k]);
++    else
++      cb[k] = 255 << 16, cdx[k] = cdy[k] = 0;
++  }
++  for (int k = 0; k < 4; ++k)
++    R.w[10 + k] = s64(Pack(cb[k], cdx[k]));
++  R.w[14] = s64(Pack(cdy[0], cdy[1]));
++  R.w[15] = s64(Pack(cdy[2], cdy[3]));
++
++  // Texture of the first stage
++  u32 mode = 0;
++  const auto& order = bpmem.tevorders[0];
++  const Texture* tex = nullptr;
++  if (order.getEnable(0))
++    tex = GetTexture(order.getTexMap(0));
++  if (tex)
++  {
++    const u32 texmap = order.getTexMap(0);
++    const u32 coord = std::min<u32>(order.getTexCoord(0), 7);
++    const bool proj = !(v0->texCoords[coord].z == 1.0f && v1->texCoords[coord].z == 1.0f &&
++                        v2->texCoords[coord].z == 1.0f);
++    const Slope& qs = proj ? ts[coord][2] : ws;
++    const Slope& ss = ts[coord][0];
++    const Slope& tts = ts[coord][1];
++    double qmax = 0, qmin = 1e30;
++    for (const s32 x : {x0, x1})
++      for (const s32 y : {y0, y1})
++      {
++        const double q = PlaneAt(qs, x, y);
++        qmax = std::max(qmax, std::abs(q));
++        qmin = std::min(qmin, q);
++      }
++    if (qmin > 0 && qmax > 0)
++    {
++      // Mipmap level from texels per pixel
++      const auto unit = bpmem.tex.GetUnit(texmap);
++      u32 level = 0;
++      u32 levels = 0;
++      while (levels < 11 && tex->levels[levels].width > 0)
++        ++levels;
++      if (unit.texMode0.mipmap_filter != MipMode::None && levels > 1)
++      {
++        const auto& p0 = v0->screenPosition;
++        const auto& p1 = v1->screenPosition;
++        const auto& p2 = v2->screenPosition;
++        const double pixels =
++            std::abs((p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y));
++        const auto& a = v0->texCoords[coord];
++        const auto& b = v1->texCoords[coord];
++        const auto& cc = v2->texCoords[coord];
++        double texels;
++        if (!proj)
++          texels = (b.x - a.x) * (cc.y - a.y) - (cc.x - a.x) * (b.y - a.y);
++        else
++          texels = (a.x * (b.y * cc.z - cc.y * b.z) - b.x * (a.y * cc.z - cc.y * a.z) +
++                    cc.x * (a.y * b.z - b.y * a.z)) /
++                   (double(a.z) * b.z * cc.z);
++        texels = std::abs(texels);
++        if (pixels > 0 && texels > pixels)
++        {
++          const double lod = 0.5 * std::log2(texels / pixels) + (unit.texMode0.lod_bias / 32.0);
++          const u32 max_level = std::min<u32>(levels - 1, unit.texMode1.max_lod >> 4);
++          level = std::min<u32>(u32(std::max(0.0, lod + 0.5)), max_level);
++        }
++      }
++      const Texture::Level& l = tex->levels[level];
++      const u32 addr = Upload(tex, level);
++      if (addr && l.width > 0 && l.width <= 2048 && l.height > 0 && l.height <= 2048)
++      {
++        // q scaled so its largest value is 2^24; s and t in 1/256 texel of this level.
++        const double k = 16777216.0 / qmax;
++        const double st_scale = k * 256.0 / double(1 << level);
++        // Move the texture by whole periods so the numbers stay small.
++        const double cx = (x0 + x1) * 0.5, cy = (y0 + y1) * 0.5;
++        const double qc = PlaneAt(qs, s32(cx), s32(cy));
++        auto shift = [&](const Slope& p, double size) {
++          const double u = PlaneAt(p, s32(cx), s32(cy)) / qc / double(1 << level);
++          return std::floor(u / (2 * size)) * 2 * size;
++        };
++        const double su = shift(ss, l.width), sv = shift(tts, l.height);
++        auto plane = [&](const Slope& p, double off, s64* out) {
++          // (p - off * q * 2^level) scaled
++          const double lv = double(1 << level);
++          out[0] = Fix(PlaneAt(p, x0, y0) - off * lv * PlaneAt(qs, x0, y0), st_scale * 65536.0);
++          out[1] = Fix(p.dfdx - off * lv * qs.dfdx, st_scale * 65536.0);
++          out[2] = Fix(p.dfdy - off * lv * qs.dfdy, st_scale * 65536.0);
++        };
++        R.w[17] = Fix(PlaneAt(qs, x0, y0), k * 65536.0);
++        R.w[18] = Fix(qs.dfdx, k * 65536.0);
++        R.w[19] = Fix(qs.dfdy, k * 65536.0);
++        plane(ss, su, &R.w[20]);
++        plane(tts, sv, &R.w[23]);
++        mode = UsesRas(bpmem.combiners[0].colorC) ? 1 : 2;
++        R.w[16] = s64(u64(addr) | u64(l.width - 1) << 32 | u64(l.height - 1) << 43 |
++                      u64(u32(WrapMode(unit.texMode0.wrap_s)) & 3) << 54 |
++                      u64(u32(WrapMode(unit.texMode0.wrap_t)) & 3) << 56 | u64(mode) << 58);
++      }
++    }
++  }
++  if (mode == 0)
++    R.w[16] = 0;
++  // Alpha test and blending
++  const u64 at = bpmem.alpha_test.hex, bm = bpmem.blendmode.hex;
++  R.w[26] = s64((at >> 16 & 7) | (at & 255) << 3 | (at >> 19 & 7) << 11 | (at >> 8 & 255) << 14 |
++                (at >> 22 & 3) << 22 | 1ull << 24 | (bm >> 8 & 7) << 25 | (bm >> 5 & 7) << 28 |
++                (bm & 1) << 31 | (bm >> 11 & 1) << 32);
++}
++
++static void Clear(s32 left, s32 right, s32 top, s32 bottom, u32 color, u32 depth, bool color_on,
++                  bool depth_on)
++{
++  if (left >= right || top >= bottom || (!color_on && !depth_on))
++    return;
++  if (!s_force_box && s_count == 0 && color_on && depth_on && left <= 0 && top <= 0 && right >= 640 && bottom >= 480 &&
++      !std::getenv("DOLPHIN_FPGA_NOFILL"))
++  {
++    s_pend_clear = true;
++    s_pend_rgba = (color & 0xff) | (color >> 16 & 0xff) << 8 | (color >> 8 & 0xff) << 16 | (color >> 24) << 24;
++    s_pend_z = depth & 0xffffff;
++    s_pend_color = color;
++    s_dirty_top = 0;
++    s_dirty_bottom = EFB_HEIGHT - 1;
++    return;
++  }
++  Record& R = NewRecord(top, bottom - 1);
++  std::memset(&R, 0, sizeof R);  // edges all zero: every pixel of the box is inside
++  R.w[6] = s64(BoxWord(left, top, right - 1, bottom - 1, depth_on, 7, depth_on, color_on) | 1ull << 54);
++  R.w[7] = s64(depth & 0xffffff) << 24;
++  // color is A<<24 | G<<16 | B<<8 | R
++  const u32 rgba[4] = {color & 0xff, color >> 16 & 0xff, color >> 8 & 0xff, color >> 24};
++  for (int k = 0; k < 4; ++k)
++    R.w[10 + k] = s64(rgba[k]) << 16;
++}
++
++// Copy the EFB rectangle into the picture at the start of the framebuffer memory, on the FPGA.
++static void Picture(s32 left, s32 top, s32 right, s32 bottom)
++{
++  Submit();
++  WaitIdle();
++  left = std::clamp<s32>(left, 0, EFB_WIDTH - 2) & ~1;
++  top = std::clamp<s32>(top, 0, EFB_HEIGHT - 1);
++  const u32 rows = u32(std::clamp<s32>(bottom - top, 1, 480));
++  const u32 words = std::min<u32>((u32((right - left + 1) / 2) + 63) & ~63u, 320);
++  s_ctrl[2] = s_fb_phys + EFB_OFF + u32(top) * STRIDE + u32(left) * 4;
++  s_ctrl[3] = s_fb_phys;
++  s_ctrl[5] = words | u64(rows) << 16;
++  s_ctrl[6] = u64(STRIDE) << 32 | u64(2560) << 48;
++  s_ctrl[10] = (words * 2) | u64(rows) << 16 | u64(2560) << 32;
++  s_ctrl[1] = s_fb_phys | 1ull << 32 | 1ull << 35;
++  __sync_synchronize();
++  s_ctrl[0] = ++s_seq;
++  s_busy = true;
++  ++s_pics;
++  Stats();
++}
++
++// Bring the rows the FPGA changed back into Dolphin's EFB.
++static void Download()
++{
++  if (s_dirty_bottom < s_dirty_top)
++    return;
++  const auto start = std::chrono::steady_clock::now();
++  const s32 top = std::max(s_dirty_top, 0), bottom = std::min<s32>(s_dirty_bottom, EFB_HEIGHT - 1);
++  const bool rgba6 = bpmem.zcontrol.pixel_format == PixelFormat::RGBA6_Z24;
++  static u32 row[EFB_WIDTH];
++  for (s32 y = top; y <= bottom; ++y)
++  {
++    std::memcpy(row, s_fb + EFB_OFF + size_t(y) * STRIDE, sizeof row);
++    u8* dst = EfbInterface::GetPixelPointer(0, u16(y), false);
++    for (u32 x = 0; x < EFB_WIDTH; ++x)
++    {
++      const u32 p = row[x];
++      const u32 r = p & 0xff, g = p >> 8 & 0xff, b = p >> 16 & 0xff, a = p >> 24;
++      const u32 v = rgba6 ? (r >> 2) << 18 | (g >> 2) << 12 | (b >> 2) << 6 | a >> 2 :
++                            r << 16 | g << 8 | b;
++      dst[3 * x] = u8(v);
++      dst[3 * x + 1] = u8(v >> 8);
++      dst[3 * x + 2] = u8(v >> 16);
++    }
++  }
++  s_dirty_top = EFB_HEIGHT;
++  s_dirty_bottom = -1;
++  s_down_us += std::chrono::duration_cast<std::chrono::microseconds>(
++                   std::chrono::steady_clock::now() - start)
++                   .count();
++}
++
++static void Sync()
++{
++  Submit();
++  WaitIdle();
++  Download();
++  ++s_syncs;
++  Stats();
++}
++}  // namespace Fpga
 diff --git a/Source/Core/VideoBackends/Software/FastRaster.inl b/Source/Core/VideoBackends/Software/FastRaster.inl
 new file mode 100644
-index 0000000..46b5bb6
+index 0000000..eef0292
 --- /dev/null
 +++ b/Source/Core/VideoBackends/Software/FastRaster.inl
-@@ -0,0 +1,1961 @@
+@@ -0,0 +1,1968 @@
 +// MiSTer port: fast path for the software renderer. Included by Rasterizer.cpp.
 +//
 +// The reference path looks everything up again for every pixel. This one resolves the state once
@@ -5929,8 +6442,15 @@ index 0000000..46b5bb6
 +  return *painter;
 +}
 +
++#include "VideoBackends/Software/FastFpga.inl"
++
 +static void Sync()
 +{
++  if (Fpga::On())
++  {
++    Fpga::Sync();
++    return;
++  }
 +  GetPainter().Wait();
 +}
 +
@@ -6869,7 +7389,7 @@ index 0000000..7d42cf4
 +  ctx.drawn += vget_lane_u32(vpadd_u32(drawn, drawn), 0);
 +}
 diff --git a/Source/Core/VideoBackends/Software/Rasterizer.cpp b/Source/Core/VideoBackends/Software/Rasterizer.cpp
-index 2839e05..580e9c3 100644
+index 2839e05..488713a 100644
 --- a/Source/Core/VideoBackends/Software/Rasterizer.cpp
 +++ b/Source/Core/VideoBackends/Software/Rasterizer.cpp
 @@ -4,19 +4,42 @@
@@ -6929,7 +7449,7 @@ index 2839e05..580e9c3 100644
  static void Draw(s32 x, s32 y, s32 xi, s32 yi)
  {
    INCSTAT(g_stats.this_frame.rasterized_pixels);
-@@ -305,112 +335,145 @@ static void BuildBlock(s32 blockX, s32 blockY)
+@@ -305,112 +335,163 @@ static void BuildBlock(s32 blockX, s32 blockY)
    }
  }
  
@@ -6956,21 +7476,11 @@ index 2839e05..580e9c3 100644
 -  // The zslope should be updated now, even if the triangle is rejected by the scissor test, as
 -  // zfreeze depends on it
 -  UpdateZSlope(v0, v1, v2, scissor.x_off, scissor.y_off);
--
--  // adapted from http://devmaster.net/posts/6145/advanced-rasterization
--
--  // 28.4 fixed-point coordinates. rounded to nearest and adjusted to match hardware output
--  // could also take floor and adjust -8
--  const s32 Y1 = iround(16.0f * (v0->screenPosition.y - scissor.y_off)) - 9;
--  const s32 Y2 = iround(16.0f * (v1->screenPosition.y - scissor.y_off)) - 9;
--  const s32 Y3 = iround(16.0f * (v2->screenPosition.y - scissor.y_off)) - 9;
 +  Fast::Sync();
 +  ResolvePicture(top, bottom);
 +}
  
--  const s32 X1 = iround(16.0f * (v0->screenPosition.x - scissor.x_off)) - 9;
--  const s32 X2 = iround(16.0f * (v1->screenPosition.x - scissor.x_off)) - 9;
--  const s32 X3 = iround(16.0f * (v2->screenPosition.x - scissor.x_off)) - 9;
+-  // adapted from http://devmaster.net/posts/6145/advanced-rasterization
 +void ResolvePicture(s32 top, s32 bottom)
 +{
 +  if (!Fast::s_low_res)
@@ -6982,28 +7492,29 @@ index 2839e05..580e9c3 100644
 +  }
 +}
  
--  // Deltas
--  const s32 DX12 = X1 - X2;
--  const s32 DX23 = X2 - X3;
--  const s32 DX31 = X3 - X1;
+-  // 28.4 fixed-point coordinates. rounded to nearest and adjusted to match hardware output
+-  // could also take floor and adjust -8
+-  const s32 Y1 = iround(16.0f * (v0->screenPosition.y - scissor.y_off)) - 9;
+-  const s32 Y2 = iround(16.0f * (v1->screenPosition.y - scissor.y_off)) - 9;
+-  const s32 Y3 = iround(16.0f * (v2->screenPosition.y - scissor.y_off)) - 9;
 +bool LinesAreEqual(s32 y)
 +{
 +  return Fast::s_low_res && (y & 1) && Fast::s_line_pairs[u32(y) >> 1].detailed == 0;
 +}
  
--  const s32 DY12 = Y1 - Y2;
--  const s32 DY23 = Y2 - Y3;
--  const s32 DY31 = Y3 - Y1;
+-  const s32 X1 = iround(16.0f * (v0->screenPosition.x - scissor.x_off)) - 9;
+-  const s32 X2 = iround(16.0f * (v1->screenPosition.x - scissor.x_off)) - 9;
+-  const s32 X3 = iround(16.0f * (v2->screenPosition.x - scissor.x_off)) - 9;
 +void SyncForClear(s32 left, s32 right, s32 top, s32 bottom, bool everything)
 +{
 +  Fast::Sync();
 +  ResolveClear(left, right, top, bottom, everything);
 +}
  
--  // Fixed-point deltas
--  const s32 FDX12 = DX12 * 16;
--  const s32 FDX23 = DX23 * 16;
--  const s32 FDX31 = DX31 * 16;
+-  // Deltas
+-  const s32 DX12 = X1 - X2;
+-  const s32 DX23 = X2 - X3;
+-  const s32 DX31 = X3 - X1;
 +bool ClearUpperLinesOnly(s32 left, s32 right, s32 top, s32 bottom, bool everything)
 +{
 +  if (!Fast::s_low_res || Fast::s_no_lazy || !everything || ((left | right) & 15) != 0 ||
@@ -7013,6 +7524,31 @@ index 2839e05..580e9c3 100644
 +  }
 +  for (s32 y = top; y < bottom; y += 2)
 +    Fast::s_line_pairs[u32(y) >> 1].stale |= Fast::TileBits(left, right);
++  return true;
++}
+ 
+-  const s32 DY12 = Y1 - Y2;
+-  const s32 DY23 = Y2 - Y3;
+-  const s32 DY31 = Y3 - Y1;
++bool FpgaClear(s32 left, s32 right, s32 top, s32 bottom, u32 color, u32 depth, bool color_on,
++               bool depth_on)
++{
++  if (!Fast::Fpga::On())
++    return false;
++  Fast::Fpga::Clear(left, right, top, bottom, color, depth, color_on, depth_on);
++  return true;
++}
+ 
+-  // Fixed-point deltas
+-  const s32 FDX12 = DX12 * 16;
+-  const s32 FDX23 = DX23 * 16;
+-  const s32 FDX31 = DX31 * 16;
++bool FpgaPicture(s32 left, s32 top, s32 right, s32 bottom)
++{
++  if (!Fast::Fpga::On())
++    return false;
++  if (right > left && bottom > top)
++    Fast::Fpga::Picture(left, top, right, bottom);
 +  return true;
 +}
  
@@ -7160,7 +7696,7 @@ index 2839e05..580e9c3 100644
  
    // Start in corner of 2x2 block
    s32 block_minx = minx & ~(BLOCK_SIZE - 1);
-@@ -503,6 +566,133 @@ static void DrawTriangleFrontFace(const OutputVertexData* v0, const OutputVertex
+@@ -503,6 +584,139 @@ static void DrawTriangleFrontFace(const OutputVertexData* v0, const OutputVertex
    }
  }
  
@@ -7258,6 +7794,12 @@ index 2839e05..580e9c3 100644
 +  if (DY31 < 0 || (DY31 == 0 && DX31 > 0))
 +    C3++;
 +
++  if (Fast::Fpga::On())
++  {
++    Fast::Fpga::Triangle(minx, maxx, miny, maxy, {C1, C2, C3}, {DX12, DX23, DX31}, {DY12, DY23, DY31},
++                         v0, v1, v2, ZSlope, WSlope, ColorSlopes, TexSlopes);
++    return;
++  }
 +  if (Fast::Current().usable)
 +  {
 +    Fast::Triangle& tri = Fast::NewTriangle();
@@ -7295,7 +7837,7 @@ index 2839e05..580e9c3 100644
                             const OutputVertexData* v2)
  {
 diff --git a/Source/Core/VideoBackends/Software/Rasterizer.h b/Source/Core/VideoBackends/Software/Rasterizer.h
-index d9cd4a6..4b4e856 100644
+index d9cd4a6..c69b8ba 100644
 --- a/Source/Core/VideoBackends/Software/Rasterizer.h
 +++ b/Source/Core/VideoBackends/Software/Rasterizer.h
 @@ -3,6 +3,8 @@
@@ -7307,7 +7849,7 @@ index d9cd4a6..4b4e856 100644
  #include "Common/CommonTypes.h"
  
  struct OutputVertexData;
-@@ -11,6 +13,34 @@ namespace Rasterizer
+@@ -11,6 +13,39 @@ namespace Rasterizer
  {
  void Init();
  void ScissorChanged();
@@ -7328,6 +7870,11 @@ index d9cd4a6..4b4e856 100644
 +bool ClearUpperLinesOnly(s32 left, s32 right, s32 top, s32 bottom, bool everything);
 +// Has something done by the second core after all that was drawn until now. Returns its number.
 +bool HasBackground();
++// When the FPGA draws: copies the EFB rectangle to the picture it shows (an empty one only asks).
++bool FpgaPicture(s32 left, s32 top, s32 right, s32 bottom);
++// Clears on the FPGA when it draws; false when it does not.
++bool FpgaClear(s32 left, s32 right, s32 top, s32 bottom, u32 color, u32 depth, bool color_on,
++               bool depth_on);
 +u32 InBackground(std::function<void()> job);
 +void WaitForBackground(u32 number);
 +// Waits if any of this memory is going to be written in the background.
@@ -8044,10 +8591,10 @@ index 7004c50..7b8027e 100644
  
  }  // namespace SW
 diff --git a/Source/Core/VideoBackends/Software/SWOGLWindow.cpp b/Source/Core/VideoBackends/Software/SWOGLWindow.cpp
-index a002e3e..b40471a 100644
+index a002e3e..a0ab718 100644
 --- a/Source/Core/VideoBackends/Software/SWOGLWindow.cpp
 +++ b/Source/Core/VideoBackends/Software/SWOGLWindow.cpp
-@@ -3,114 +3,268 @@
+@@ -3,114 +3,288 @@
  
  #include "VideoBackends/Software/SWOGLWindow.h"
  
@@ -8144,7 +8691,7 @@ index a002e3e..b40471a 100644
 +  if (var.bits_per_pixel != 16 && var.bits_per_pixel != 32)
      return false;
 -  }
--
+ 
 -  std::string frag_shader = "in vec2 TexCoord;\n"
 -                            "out vec4 ColorOut;\n"
 -                            "uniform sampler2D samp;\n"
@@ -8158,7 +8705,7 @@ index a002e3e..b40471a 100644
 -                              "	gl_Position = vec4(rawpos * 2.0 - 1.0, 0.0, 1.0);\n"
 -                              "	TexCoord = vec2(rawpos.x, -rawpos.y);\n"
 -                              "}\n";
- 
+-
 -  std::string header = m_gl_context->IsGLES() ? "#version 300 es\n"
 -                                                "precision highp float;\n" :
 -                                                "#version 140\n";
@@ -8174,6 +8721,19 @@ index a002e3e..b40471a 100644
 +  }
  
 -  m_image_program = GLUtil::CompileProgram(header + vertex_shader, header + frag_shader);
++  if (std::getenv("DOLPHIN_FPGA"))
++  {
++    // The GCDraw core shows a 640x480 picture from the start of this memory; the rest is its.
++    m_width = 640;
++    m_height = 480;
++    m_line_length = 2560;
++    m_bytes_per_pixel = 4;
++    for (int i = 0; i < 3; ++i)
++    {
++      m_shift[i] = 8 * i;
++      m_bits[i] = 8;
++    }
++  }
 +  m_fb_size = size_t(m_line_length) * m_height;
 +  void* const map = mmap(nullptr, m_fb_size, PROT_READ | PROT_WRITE, MAP_SHARED, m_fd, 0);
 +  if (map == MAP_FAILED)
@@ -8297,6 +8857,9 @@ index a002e3e..b40471a 100644
 -  glBindTexture(GL_TEXTURE_2D, m_image_texture);
 -
 -  // TODO: Apply xfb_region
+-
+-  glPixelStorei(GL_UNPACK_ALIGNMENT, 4);  // 4-byte pixel alignment
+-  glPixelStorei(GL_UNPACK_ROW_LENGTH, sw_image->GetConfig().width);
 +  const SW::SWTexture* const sw_image = static_cast<const SW::SWTexture*>(image);
 +  const u32 tex_width = sw_image->GetConfig().width;
 +  const u32 tex_height = sw_image->GetConfig().height;
@@ -8307,9 +8870,6 @@ index a002e3e..b40471a 100644
 +  if (width == 0 || height == 0)
 +    return;
  
--  glPixelStorei(GL_UNPACK_ALIGNMENT, 4);  // 4-byte pixel alignment
--  glPixelStorei(GL_UNPACK_ROW_LENGTH, sw_image->GetConfig().width);
--
 -  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, static_cast<GLsizei>(sw_image->GetConfig().width),
 -               static_cast<GLsizei>(sw_image->GetConfig().height), 0, GL_RGBA, GL_UNSIGNED_BYTE,
 -               sw_image->GetData(0, 0));
@@ -8321,6 +8881,12 @@ index a002e3e..b40471a 100644
 -  glUseProgram(m_image_program);
 +void SWOGLWindow::ShowPicture(const u8* yuv, u32 stride, u32 width, u32 height, u32 total_skipped)
 +{
++  if (!yuv)
++  {
++    // The FPGA already put the picture in the framebuffer memory.
++    Show(m_fb, m_line_length / 4, width, height, total_skipped);
++    return;
++  }
 +  static std::vector<u8> rgba;
 +  rgba.resize(size_t(width) * height * 4);
 +  TexDecoder_DecodeXFB(rgba.data(), yuv, width, height, stride);
@@ -8334,13 +8900,14 @@ index a002e3e..b40471a 100644
 +  using Clock = std::chrono::steady_clock;
 +  static u32 s_pictures = 0;
 +  static Clock::duration s_copy_time{};
-+  if (m_fb)
++  if (m_fb && rgba != m_fb)
 +  {
 +    const Clock::time_point start = Clock::now();
 +    Blit(rgba, stride_pixels, width, height);
 +    s_copy_time += Clock::now() - start;
 +  }
-+  if (!m_dump_dir.empty())
++  // Reading the framebuffer memory is slow, so only some of the FPGA's pictures are saved.
++  if (!m_dump_dir.empty() && rgba && (rgba != m_fb || m_frame % 30 == 0))
 +    Dump(rgba, stride_pixels, width, height);
 +  static u32 s_last_skipped = 0;
 +  m_frame += 1 + total_skipped - s_last_skipped;
@@ -8771,7 +9338,7 @@ index 604e18d..2ad99eb 100644
    SetupUnit m_setup_unit;
  };
 diff --git a/Source/Core/VideoBackends/Software/SWmain.cpp b/Source/Core/VideoBackends/Software/SWmain.cpp
-index 66c96f5..323c763 100644
+index 66c96f5..7310126 100644
 --- a/Source/Core/VideoBackends/Software/SWmain.cpp
 +++ b/Source/Core/VideoBackends/Software/SWmain.cpp
 @@ -3,6 +3,9 @@
@@ -8805,7 +9372,7 @@ index 66c96f5..323c763 100644
  #include "VideoCommon/VideoCommon.h"
  #include "VideoCommon/VideoConfig.h"
  
-@@ -89,6 +99,76 @@ void VideoSoftware::InitBackendInfo(const WindowSystemInfo& wsi)
+@@ -89,6 +99,84 @@ void VideoSoftware::InitBackendInfo(const WindowSystemInfo& wsi)
    g_backend_info.AAModes = {1};
  }
  
@@ -8825,6 +9392,8 @@ index 66c96f5..323c763 100644
 +
 +  AsyncPicture::s_copy = [](u32 address, u32 stride, const MathUtil::Rectangle<int>& rect,
 +                            float y_scale, float gamma) {
++    if (Rasterizer::FpgaPicture(rect.left, rect.top, rect.right, rect.bottom))
++      return true;
 +    const u32 height = u32(rect.GetHeight() * y_scale);
 +    const u32 size = stride * height;
 +    u8* const to = Core::System::GetInstance().GetMemory().GetPointerForRange(address, size);
@@ -8846,6 +9415,12 @@ index 66c96f5..323c763 100644
 +  };
 +
 +  AsyncPicture::s_show = [window](u32 address, u32 width, u32 height, u32 stride) {
++    if (Rasterizer::FpgaPicture(0, 0, 0, 0))
++    {
++      window->ShowPicture(nullptr, 0, 640, 480, FrameSkip::s_total_skipped);
++      ++g_texture_epoch;
++      return true;
++    }
 +    auto it = s_pictures.upper_bound(address);
 +    if (it == s_pictures.begin() || address >= std::prev(it)->second.end || stride == 0 ||
 +        width * 2 > stride)
@@ -8882,7 +9457,7 @@ index 66c96f5..323c763 100644
  bool VideoSoftware::Initialize(const WindowSystemInfo& wsi)
  {
    std::unique_ptr<SWOGLWindow> window = SWOGLWindow::Create(wsi);
-@@ -97,6 +177,8 @@ bool VideoSoftware::Initialize(const WindowSystemInfo& wsi)
+@@ -97,6 +185,8 @@ bool VideoSoftware::Initialize(const WindowSystemInfo& wsi)
  
    Clipper::Init();
    Rasterizer::Init();
@@ -8891,7 +9466,7 @@ index 66c96f5..323c763 100644
  
    return InitializeShared(std::make_unique<SWGfx>(std::move(window)),
                            std::make_unique<SWVertexLoader>(), std::make_unique<PerfQuery>(),
-@@ -106,6 +188,9 @@ bool VideoSoftware::Initialize(const WindowSystemInfo& wsi)
+@@ -106,6 +196,9 @@ bool VideoSoftware::Initialize(const WindowSystemInfo& wsi)
  
  void VideoSoftware::Shutdown()
  {

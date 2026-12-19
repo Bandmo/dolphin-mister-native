@@ -5,7 +5,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef SIMDUMP
 #include <sys/mman.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -190,10 +192,15 @@ int main(int argc, char** argv)
   int n = argc > 1 ? atoi(argv[1]) : 100;
   rnd_state = argc > 2 ? atoi(argv[2]) : 1;
   if (n < 1 || n > 512) n = 100;
+#ifdef SIMDUMP
+  // For the simulator: build everything in a plain buffer and write it to files instead of running the FPGA.
+  char* m = calloc(1, SIZE);
+#else
   int fd = open("/dev/mem", O_RDWR | O_SYNC);
   if (fd < 0) { perror("open /dev/mem"); return 1; }
   char* m = mmap(0, SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, BASE);
   if (m == MAP_FAILED) { perror("mmap"); return 1; }
+#endif
   ctrl = (volatile uint64_t*)m;
   uint32_t* pic = (uint32_t*)(m + PIC);
   volatile uint64_t* list = (volatile uint64_t*)(m + LIST);
@@ -245,10 +252,32 @@ int main(int argc, char** argv)
 
   // the picture and depth start in memory; the triangles go in two lists, each drawn over the last
   uint32_t* zb = (uint32_t*)(m + ZB);
-  for (int i = 0; i < W * H; ++i) { pic[i] = clear; zb[i] = 0xFFFFFF; }
+  // CLEARMODE=1: memory starts as rubbish, and the first list clears every tile itself
+  int clearmode = getenv("CLEARMODE") != NULL;
+  for (int i = 0; i < W * H; ++i) { pic[i] = clearmode ? 0x5a5a5a5a : clear; zb[i] = clearmode ? 0x123456 : 0xFFFFFF; }
   int half = count > 1 ? count / 2 : count;
   uint64_t st = 0;
   double tw = 0;
+#ifdef SIMDUMP
+  {
+    FILE* f = fopen("sim_cmds.txt", "w");
+    for (int part = 0; part < 2; ++part) {
+      int first = part ? half : 0, num = part ? count - half : half;
+      if (num <= 0) continue;
+      fprintf(f, "%016llx %016llx %016llx %016llx %016llx\n",
+              (unsigned long long)((uint64_t)(BASE + LIST + first * 256) | (uint64_t)num << 32),
+              (unsigned long long)((uint64_t)(BASE + PIC) | (uint64_t)(W * 4) << 32 | (uint64_t)(W / 32) << 48 | (uint64_t)(H / 32) << 56),
+              (unsigned long long)(clear | (uint64_t)0xFFFFFF << 32),
+              (unsigned long long)((uint64_t)(BASE + ZB) | (uint64_t)!(clearmode && part == 0) << 32 | 1ull << 33),
+              (unsigned long long)((uint64_t)(BASE + PIC) | 1ull << 32 | 1ull << 34));
+    }
+    fclose(f);
+    f = fopen("sim_mem.bin", "wb"); fwrite(m, 1, SIZE, f); fclose(f);
+    f = fopen("sim_ref.bin", "wb"); fwrite(ref, 4, W * H, f); fwrite(refz, 4, W * H, f); fclose(f);
+    printf("%d triangles written for the simulator\n", count);
+    return 0;
+  }
+#endif
   for (int part = 0; part < 2; ++part) {
     int first = part ? half : 0, num = part ? count - half : half;
     if (num <= 0) continue;
@@ -256,7 +285,7 @@ int main(int argc, char** argv)
     ctrl[5] = (uint64_t)(BASE + LIST + first * 256) | (uint64_t)num << 32;
     ctrl[6] = (uint64_t)(BASE + PIC) | (uint64_t)(W * 4) << 32 | (uint64_t)(W / 32) << 48 | (uint64_t)(H / 32) << 56;
     ctrl[7] = clear | (uint64_t)0xFFFFFF << 32;
-    ctrl[9] = (uint64_t)(BASE + ZB) | 1ull << 32 | 1ull << 33;
+    ctrl[9] = (uint64_t)(BASE + ZB) | (uint64_t)!(clearmode && part == 0) << 32 | 1ull << 33;
     ctrl[1] = (uint64_t)(BASE + PIC) | 1ull << 32 | 1ull << 34;
     __sync_synchronize();
     ctrl[0] = seq;

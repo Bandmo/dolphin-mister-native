@@ -3,12 +3,48 @@
 The Dolphin GameCube emulator, built for the ARM chip inside the MiSTer (DE10-Nano). The game runs
 on the MiSTer's own processor; no PC is involved. A full GameCube FPGA core does not fit this
 board, so this takes the hybrid route DreamSTer takes for the Dreamcast: the ARM emulates the
-console, and the FPGA helps where it can. Today the FPGA scales the picture; drawing on the FPGA
-is the next step (see [`fpga/DESIGN.md`](fpga/DESIGN.md)).
+console, and the FPGA helps where it can. An FPGA core in this repository, GCDraw, draws the
+GameCube's 3D pictures (see [`fpga/DESIGN.md`](fpga/DESIGN.md)).
 
-**Experimental. It runs on a real MiSTer, but far below full speed.** Sound plays through the
-MiSTer's outputs but is choppy, since the game runs slowly. Measured on 17 and 18 December 2026
-with `LOWRES=1`:
+**This is a proof of concept, not a way to play GameCube games.** Games boot and run on a real
+MiSTer, but well below full speed, and sound is choppy because of it.
+
+## Where it ends up, and why it stops here
+
+Measured on 18 December 2026, the first 90 seconds from boot, both cores, 1 GHz, `LOWRES=1`:
+
+| Game | ARM only | ARM + GCDraw core |
+| --- | --- | --- |
+| Animal Crossing | 11% | 26% |
+| Luigi's Mansion | 25% | 52 to 55% (38% in heavier scenes) |
+
+Drawing on the FPGA roughly doubles the speed. It does not make games playable, and on this board
+nothing will: what is left is the ARM translating the GameCube's PowerPC code, and a 1 GHz
+Cortex-A9 is about 4 to 5 times too slow for that. Even with drawing that took no time at all,
+Animal Crossing would reach about 30%. A PowerPC built in this FPGA would run at about 100 MHz,
+slower than emulating it. Realistically this board tops out around 40 to 50% in light games.
+
+The way to full speed is a faster ARM next to the FPGA, such as the DE25-Nano's Cortex-A76 cores
+(the same kind as a Raspberry Pi 5, which runs many GameCube games near full speed). The translator,
+the GCDraw core and the MiSTer plumbing here carry over to such a board. That is untested.
+
+![Animal Crossing drawn by the FPGA](docs/fpga-animal-crossing.png)
+
+### Drawing on the FPGA (`Dolphin_GameCube_FPGA`), experimental
+
+The GCDraw core draws textured, shaded, depth-tested triangles with alpha test and blending, in
+32x32 tiles, at 100 MHz, and shows the finished picture through MiSTer's own scaler. Each change
+is checked against the same maths on the ARM, pixel for pixel, on the board and in a simulator.
+
+What it does not do yet, so some scenes draw wrong: more than the first TEV (shading) stage, fog,
+indirect textures, and effects that copy the picture into a texture. Luigi's Mansion's forest draws
+correctly; the mansion outside is washed out and striped:
+
+![Correct](docs/fpga-luigi-forest.png) ![Wrong: fog and later TEV stages missing](docs/fpga-luigi-mansion-wrong.png)
+
+### ARM only (`Dolphin_GameCube`)
+
+Earlier measurements, 17 and 18 December 2026, `LOWRES=1`:
 
 ![First pictures on the MiSTer](docs/first-frames.png)
 
@@ -27,7 +63,7 @@ with `LOWRES=1`:
 | Animal Crossing, after the intro, `FRAMESKIP=1` | 4.7 to 6 | about 16% |
 | Luigi's Mansion, mansion hall, `FRAMESKIP=1` | 1.1 | about 7.5% |
 
-In most games the ARM spends its time drawing, which is why drawing is moving to the FPGA. Melee
+In most games the ARM spends its time drawing, which is why drawing moved to the FPGA. Melee
 fights are limited by the game's own code instead: about 17.5% even with almost no drawing.
 
 ![Melee fights on the MiSTer](docs/melee-fights.png)
@@ -37,11 +73,13 @@ fights are limited by the game's own code instead: about 17.5% even with almost 
 
 1. Download the latest release zip from this repository's Releases page and copy everything inside
    its `sdcard/` folder to the top of the MiSTer's SD card (`/media/fat`). It adds
-   `dolphin/`, `Scripts/Dolphin_GameCube.sh` and `games/GameCube/`, and replaces nothing that comes
+   `dolphin/`, `Scripts/Dolphin_GameCube.sh`, `Scripts/Dolphin_GameCube_FPGA.sh` and `games/GameCube/`, and replaces nothing that comes
    with MiSTer. (The repository itself holds the source and scripts; the built program, `padfeed` and
    Dolphin's `Sys` folder are in the release.)
 2. Put a disc image (.iso, .gcm, .rvz, .ciso or .gcz) in `games/GameCube/`.
-3. On the MiSTer, open the Scripts menu and run `Dolphin_GameCube`.
+3. On the MiSTer, open the Scripts menu and run `Dolphin_GameCube`, or `Dolphin_GameCube_FPGA` to
+   have the FPGA draw. The FPGA one loads the GCDraw core, runs the game with both cores, and loads
+   the MiSTer menu again when the game stops.
 
 The first picture can take minutes. Hold Start + Select on one pad, or Esc on a keyboard, for two seconds to quit (`log.txt` says which one asked). It also stops by
 itself after 30 minutes.
@@ -80,7 +118,13 @@ and ninja. Dolphin is GPL-2.0-or-later, so anyone given the program must be able
 
 Built-in checks, set as environment variables: `DOLPHIN_JIT_TEST=1` compares the translator with
 Dolphin's interpreter at startup, and `DOLPHIN_SW_VERIFY=1` draws every triangle with both the old
-and new code and counts differences.
+and new code and counts differences. `DOLPHIN_FPGA=1` (with the GCDraw core loaded) sends the
+drawing to the FPGA and prints, every 5 seconds, where the FPGA's time went.
+
+The GCDraw core is in `fpga/gcdraw` (Quartus 17.0.2 Lite, from Template_MiSTer). `fpga/test/gctri.c`
+draws random triangles on the board and compares every pixel with the ARM's maths.
+`fpga/sim/run.py` does the same in a simulator (Icarus Verilog, from OSS CAD Suite) using a
+memory image `gctri` writes when built with `-DSIMDUMP`.
 
 ## Credits
 

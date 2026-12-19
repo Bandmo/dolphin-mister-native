@@ -1,10 +1,50 @@
 # Drawing GameCube pictures on the MiSTer's FPGA
 
-Status: step 1 works on a real MiSTer (18 Dec 2026). The GCDraw core in `fpga/gcdraw` (built from
-Template_MiSTer with Quartus 17.0.2 Lite) shows a 640x480 picture straight from shared DDR and fills
-rectangles on command; `fpga/test/gctest.c` checks it from the ARM. 18% of the FPGA used.
+Status, 18 Dec 2026: steps 1 to 3 and part of 4 work on a real MiSTer, and the project stops here
+as a proof of concept (see the README for why). The GCDraw core in `fpga/gcdraw` (Quartus 17.0.2
+Lite, Template_MiSTer) uses 33% of the FPGA's logic, 32% of its block memory and 88% of its DSPs,
+at 100 MHz.
 
-## Why
+## What the core does
+
+- Takes lists of up to 512 set-up triangles (256-byte records) from shared DDR. Each list is
+  drawn in 32x32 tiles: the tile's colour and depth are loaded (or filled with the clear colour),
+  every triangle touching it is drawn, and the tile is stored again.
+- Per pixel: edge test, depth (24 bit, all 8 GX compares), Gouraud colour, perspective-correct
+  texture coordinates (two pipelined dividers), wrap/clamp/mirror, a 1024-line texture cache,
+  colour-times-texture or texture, alpha test (both compares, all 4 ways of joining them) and
+  blending (GX factors, subtract). One pixel a clock.
+- A scanner tests 4 pixels at a time against the three edges, skips groups outside the triangle,
+  and leaves a row once it has passed the triangle; a small queue keeps texture stalls away from it.
+- Copies the finished picture to the framebuffer that MiSTer's scaler shows, so the ARM never
+  touches the picture.
+- Reports where its time went (drawing, texture waits, tile loads and stores).
+
+Dolphin's side is `FastFpga.inl` in the patch: it turns the software renderer's triangles into
+records, uploads each texture once, and turns EFB-to-picture copies into the core's copy command.
+
+## Results
+
+| | ARM only | GCDraw |
+| --- | --- | --- |
+| 512 random triangles (gctri) | 1345 ms | 62 ms |
+| Animal Crossing, first 90 s | 11% | 26% |
+| Luigi's Mansion, first 90 s | 25% | 52 to 55% |
+
+## Not done
+
+More TEV stages, fog, indirect textures, EFB copies into textures done on the FPGA (they come back to
+the ARM today), and 2 pixels a clock. None of these would lift the ceiling: the ARM translating the
+PowerPC code is the limit on this board.
+
+## Checking
+
+`fpga/test/gctri.c` draws random triangles with every feature on the board and compares colour and
+depth with the same maths on the ARM. `fpga/sim` runs the RTL in Icarus Verilog on the same
+memory image. Quartus 17 builds a wire that is used before its register is declared without
+complaint, but builds the wrong logic; compile with Icarus first.
+
+## Why (the original plan)
 
 Measured with the 18 Dec build (FAST launcher, 1 GHz, menu paused):
 

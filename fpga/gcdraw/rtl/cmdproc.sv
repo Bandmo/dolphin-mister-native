@@ -12,8 +12,11 @@
 //   word 6 (ARM)  draw target: [31:0] address (bytes), [47:32] stride (bytes), [55:48] tiles across, [63:56] tiles down
 //   word 7 (ARM)  [31:0] clear colour, [55:32] clear depth
 //   word 8 (FPGA) last command: [31:0] clock cycles at 100 MHz, [63:32] pixels written
+//   word 11 (FPGA) last command, in units of 256 clocks: [15:0] drawing, [31:16] waiting for textures,
+//                  [47:32] loading tiles, [63:48] storing tiles
 //   word 9 (ARM)  [31:0] depth buffer address (bytes; 4 bytes a pixel, same stride as colour),
-//                 [32] load each tile from memory first (else clear it), [33] store depth too
+//                 [32] load each tile from memory first (else clear every tile, with or without triangles,
+//                 to word 7), [33] store depth too
 //   word 10 (ARM) picture size: [11:0] width, [27:16] height, [45:32] stride in bytes (0: 640x480)
 // Tiles no triangle touches are left alone in memory.
 //
@@ -67,9 +70,10 @@ localparam S_WAIT = 0, S_RD = 1, S_RDATA = 2, S_CHECK = 3, S_FILLSET = 4, S_FILL
            S_REPORT = 6, S_RPT2 = 7, S_RPT3 = 8, S_RPT4 = 9,
            S_LOADRD = 10, S_LOADDATA = 11, S_CLEAR = 12, S_SCANA = 13, S_SCANW = 14, S_SCANB = 15,
            S_TRILOAD = 16, S_RASTER = 17, S_DRAIN = 18, S_OUTPRE = 19, S_OUTSTART = 20, S_OUTRUN = 21,
-           S_NEXTTILE = 22, S_TAGCLR = 23, S_ROWSCAN = 24, S_TILESCAN = 25, S_TLOAD = 26, S_CPRD = 27, S_CPW0 = 28, S_CPW1 = 29, S_CPW2 = 30;
+           S_NEXTTILE = 22, S_TAGCLR = 23, S_ROWSCAN = 24, S_TILESCAN = 25, S_TLOAD = 26, S_CPRD = 27, S_CPW0 = 28, S_CPW1 = 29, S_CPW2 = 30, S_RPTA = 31, S_RPTB = 32;
 
-reg  [4:0] st;
+reg  [5:0] st;
+reg [23:0] k_rast, k_stall, k_load, k_out;   // where the time went, for the ARM
 reg  [9:0] ciss, crcv, cidx, cwcnt;
 reg  [5:0] cwbeat;
 reg [31:0] csrc, cdst, cwaddr;
@@ -188,6 +192,18 @@ reg signed [63:0] C0, C1, C2, Z0, DZX, DZY;
 reg signed [31:0] CR, CG, CB, CA, DRX, DGX, DBX, DAX, DRY, DGY, DBY, DAY;
 reg signed [63:0] Q0, DQX, DQY, S0, DSX, DSY, T0, DTX, DTY;
 reg [11:0] bx0, by0, gx0, gx1, gy1, px, py;
+// Scanner: edge values at the start of the row (er) and of the current group of 4 pixels (ec);
+// a group whose best pixel is outside some edge is skipped, and a row ends once it has left the triangle.
+reg signed [63:0] er0, er1, er2, ec0, ec1, ec2, k4_0, k4_1, k4_2, kp0, kp1, kp2, kn0, kn1, kn2;
+reg [11:0] bxs, bend;
+reg        issuing, sc_done;
+reg  [3:0] mcnt;
+reg        mon;
+wire signed [63:0] tc0 = ec0 + kp0, tc1 = ec1 + kp1, tc2 = ec2 + kp2;   // best pixel of this group
+wire signed [63:0] tn0 = ec0 + kn0, tn1 = ec1 + kn1, tn2 = ec2 + kn2;   // best pixel of the next group
+wire cand_cur = !tc0[63] && !tc1[63] && !tc2[63];
+wire cand_next = !tn0[63] && !tn1[63] && !tn2[63];
+wire issue_now = issuing || cand_cur;
 reg        zen, zwr, cwr;
 reg  [2:0] zfn;
 reg [31:0] tbase;
@@ -211,6 +227,13 @@ wire [11:0] tl_y1 = tl_y0 + 12'd31;
 // Front part (position .. texture cache) stops while the cache fetches a line ("run" low);
 // the back part (combine, depth, write) keeps going and gets empty slots meanwhile.
 wire run;
+// pixels from the scanner wait here for the pipeline, so that a texture stall does not reach the scanner
+reg [11:0] fq_x [0:3], fq_y [0:3];
+reg  [1:0] fq_wp, fq_rp;
+reg  [2:0] fq_n;
+wire       sc_go = (st == S_RASTER) && !sc_done && fq_n <= 3'd2;
+wire       fq_push = sc_go && issue_now;
+wire       fq_pop = run && fq_n != 0;
 
 function [7:0] clamp8(input signed [63:0] v);
 	reg signed [63:0] s;
@@ -276,9 +299,12 @@ localparam PW = 1 + 1 + 1 + 9 + 24 + 32;
 reg [PW-1:0] dl [0:DIVL-1];
 wire [PW-1:0] dl_in = {v4, in4, o4, a4, z4, c4};
 integer di;
-always @(posedge clk) if (run) begin
-	dl[0] <= dl_in;
-	for (di = 1; di < DIVL; di = di + 1) dl[di] <= dl[di - 1];
+always @(posedge clk) begin
+	if (run) begin
+		dl[0] <= dl_in;
+		for (di = 1; di < DIVL; di = di + 1) dl[di] <= dl[di - 1];
+	end
+	if (reset) for (di = 0; di < DIVL; di = di + 1) dl[di][PW-1] <= 1'b0;
 end
 wire [PW-1:0] dl_out = dl[DIVL-1];
 
@@ -385,16 +411,26 @@ wire [31:0] bcol = !bon ? s6 :
 	 bsum(s6[15:8], d6[15:8], ps6[15:8], pd6[15:8]), bsum(s6[7:0], d6[7:0], ps6[7:0], pd6[7:0])};
 
 
+always @(posedge clk) begin
+	if (fq_push) begin
+		fq_x[fq_wp] <= px; fq_y[fq_wp] <= py;
+		fq_wp <= fq_wp + 1'd1;
+	end
+	if (fq_pop) fq_rp <= fq_rp + 1'd1;
+	fq_n <= fq_n + fq_push - fq_pop;
+	if (reset) begin fq_wp <= 0; fq_rp <= 0; fq_n <= 0; end
+end
+
 wire [31:0] texel = wa3[0] ? tc_q[63:32] : tc_q[31:0];   // wa3[0] holds the texel within the word
 wire [31:0] cvt = pt3[31:0];
 
 always @(posedge clk) begin
 	if (run) begin
 		// stage 1: pixel position
-		v1 <= (st == S_RASTER);
-		x1 <= px; y1 <= py;
-		rx1 <= {1'b0, px - bx0};
-		ry1 <= {1'b0, py - by0};
+		v1 <= fq_n != 0;
+		x1 <= fq_x[fq_rp]; y1 <= fq_y[fq_rp];
+		rx1 <= {1'b0, fq_x[fq_rp] - bx0};
+		ry1 <= {1'b0, fq_y[fq_rp] - by0};
 		// stage 2: products
 		v2 <= v1; x2 <= x1; y2 <= y1;
 		ea0 <= A0 * $signed({1'b0, x1}); eb0 <= B0 * $signed({1'b0, y1});
@@ -460,6 +496,10 @@ always @(posedge clk) begin
 	vb2 <= vb1; inb2 <= inb1; ob2 <= ob1; ab2 <= ab1; zb2 <= zb1; cb2 <= cb1;
 	// back stage 3: the old colour arrives for blending
 	vb3 <= draw && cwr; ob3 <= ob2; ab3 <= ab2; cb3 <= cb2;
+	if (reset) begin
+		v1 <= 0; v2 <= 0; v3 <= 0; v4 <= 0; vt1 <= 0; vt2 <= 0; vt3 <= 0;
+		vb1 <= 0; vb2 <= 0; vb3 <= 0;
+	end
 end
 // cache address for the read during T3 (the word address before T3 registers it)
 reg  owhich;   // writing depth rather than colour
@@ -515,6 +555,13 @@ always @(posedge clk) begin
 	if (vb6) pixels <= pixels + 1'd1;
 
 	if (st != S_WAIT && st != S_RD && st != S_RDATA && st != S_CHECK) cycles <= cycles + 1'd1;
+	if (st == S_RASTER || st == S_DRAIN) begin
+		if (stall) k_stall <= k_stall + 1'd1;
+		else k_rast <= k_rast + 1'd1;
+	end
+	if (st == S_TLOAD) k_load <= k_load + 1'd1;
+	if (cout) k_out <= k_out + 1'd1;
+	if (st == S_CHECK) begin k_rast <= 0; k_stall <= 0; k_load <= 0; k_out <= 0; end
 
 	// texture cache refill: runs while the front of the pipeline is stopped
 	case (rf_st)
@@ -716,7 +763,7 @@ always @(posedge clk) begin
 			ri <= ri + 1'd1;
 			if (ri == {1'b0, ntri} + 10'd3) begin
 				tx <= 0;
-				if (nrow == 0) st <= S_NEXTTILE;   // goes on to the next row
+				if (nrow == 0 && w9[32]) st <= S_NEXTTILE;   // goes on to the next row (a clear visits every tile)
 				else begin
 					ri <= 0; ntl <= 0; sv1 <= 0; sv2 <= 0; sv3 <= 0; sv4 <= 0;
 					st <= S_TILESCAN;
@@ -746,8 +793,8 @@ always @(posedge clk) begin
 				clr <= 0;
 				lrcv <= 0; liss <= 0;
 				lissaddr <= w6[31:0] + toff + {tx, 7'd0};
-				if (ntl == 0) st <= S_NEXTTILE;
-				else if (firstclr) st <= S_SCANA;   // the clear covers it all
+				if (ntl == 0 && w9[32]) st <= S_NEXTTILE;
+				else if (ntl != 0 && firstclr) st <= S_SCANA;   // the clear covers it all
 				else if (w9[32]) st <= S_TLOAD;
 				else st <= S_CLEAR;
 			end
@@ -836,7 +883,15 @@ always @(posedge clk) begin
 
 		S_CLEAR: begin
 			clr <= clr + 1'd1;
-			if (clr == 11'd511) st <= S_SCANA;
+			if (clr == 11'd511) begin
+				if (ntl == 0) begin
+					// no triangles here: write the cleared tile straight out
+					owhich <= 0;
+					rowbase <= tilebase;
+					st <= S_OUTPRE;
+				end
+				else st <= S_SCANA;
+			end
 		end
 
 		// ---- draw this tile's triangles
@@ -859,6 +914,22 @@ always @(posedge clk) begin
 		end
 		S_TRILOAD: begin
 			li <= li + 1'd1;
+			if (mon) begin
+				// er += A * gx0 + B * gy0, one bit of each a clock
+				er0 <= er0 + (gx0[mcnt] ? ($signed({{32{A0[31]}}, A0}) <<< mcnt) : 64'sd0) + (py[mcnt] ? ($signed({{32{B0[31]}}, B0}) <<< mcnt) : 64'sd0);
+				er1 <= er1 + (gx0[mcnt] ? ($signed({{32{A1[31]}}, A1}) <<< mcnt) : 64'sd0) + (py[mcnt] ? ($signed({{32{B1[31]}}, B1}) <<< mcnt) : 64'sd0);
+				er2 <= er2 + (gx0[mcnt] ? ($signed({{32{A2[31]}}, A2}) <<< mcnt) : 64'sd0) + (py[mcnt] ? ($signed({{32{B2[31]}}, B2}) <<< mcnt) : 64'sd0);
+				mcnt <= mcnt + 1'd1;
+				if (mcnt == 4'd11) mon <= 0;
+				// steps of the scanner
+				k4_0 <= $signed({{32{A0[31]}}, A0}) <<< 2; k4_1 <= $signed({{32{A1[31]}}, A1}) <<< 2; k4_2 <= $signed({{32{A2[31]}}, A2}) <<< 2;
+				kp0 <= A0 > 0 ? $signed({{32{A0[31]}}, A0}) * 3 : 64'sd0;
+				kp1 <= A1 > 0 ? $signed({{32{A1[31]}}, A1}) * 3 : 64'sd0;
+				kp2 <= A2 > 0 ? $signed({{32{A2[31]}}, A2}) * 3 : 64'sd0;
+			end
+			else begin
+				kn0 <= k4_0 + kp0; kn1 <= k4_1 + kp1; kn2 <= k4_2 + kp2;
+			end
 			tri_ra <= {t, li[4:0] + 5'd1};
 			if (li != 0) begin
 				case (lword)
@@ -869,6 +940,8 @@ always @(posedge clk) begin
 					4:  {B2, A2} <= tri_q;
 					5:  C2 <= tri_q;
 					6:  begin
+					    	mon <= 1; mcnt <= 0;
+					    	er0 <= C0; er1 <= C1; er2 <= C2;
 					    	bx0 <= tri_q[11:0]; by0 <= tri_q[23:12];
 					    	zen <= tri_q[48]; zfn <= tri_q[51:49]; zwr <= tri_q[52]; cwr <= tri_q[53];
 					    end
@@ -898,7 +971,10 @@ always @(posedge clk) begin
 					    	acmp0 <= tri_q[2:0]; aref0 <= tri_q[10:3]; acmp1 <= tri_q[13:11]; aref1 <= tri_q[21:14];
 					    	alog <= tri_q[23:22]; aon <= tri_q[24]; bsf <= tri_q[27:25]; bdf <= tri_q[30:28];
 					    	bon <= tri_q[31]; bsub <= tri_q[32];
-					    	px <= gx0;
+					    	px <= gx0; bxs <= gx0;
+					    	bend <= (gx0 + 12'd3 < gx1) ? gx0 + 12'd3 : gx1;
+					    	ec0 <= er0; ec1 <= er1; ec2 <= er2;
+					    	issuing <= 0; sc_done <= 0;
 					    	st <= S_RASTER;
 					    end
 					default: ;
@@ -906,16 +982,35 @@ always @(posedge clk) begin
 			end
 		end
 
-		S_RASTER: if (run) begin
-			if (px == gx1) begin
-				px <= gx0;
-				if (py == gy1) begin
-					drain <= 0;
-					st <= S_DRAIN;
-				end
+		S_RASTER: if (sc_done) begin
+			if (fq_n == 0) begin
+				drain <= 0;
+				st <= S_DRAIN;
+			end
+		end
+		else if (sc_go) begin
+			if (issue_now && px != bend) begin
+				// the next pixel of this group
+				issuing <= 1;
+				px <= px + 1'd1;
+			end
+			else if (issue_now ? (bend == gx1 || !cand_next) : (bend == gx1)) begin
+				// this row is done: nothing more of the triangle on it
+				issuing <= 0;
+				px <= gx0; bxs <= gx0;
+				bend <= (gx0 + 12'd3 < gx1) ? gx0 + 12'd3 : gx1;
+				er0 <= er0 + B0; er1 <= er1 + B1; er2 <= er2 + B2;
+				ec0 <= er0 + B0; ec1 <= er1 + B1; ec2 <= er2 + B2;
+				if (py == gy1) sc_done <= 1;
 				else py <= py + 1'd1;
 			end
-			else px <= px + 1'd1;
+			else begin
+				// the next group: issued if it may hold the triangle, else tested next clock
+				issuing <= issue_now;   // (issue_now here means cand_next was true)
+				px <= bend + 1'd1; bxs <= bend + 1'd1;
+				bend <= (bend + 12'd4 < gx1) ? bend + 12'd4 : gx1;
+				ec0 <= ec0 + k4_0; ec1 <= ec1 + k4_1; ec2 <= ec2 + k4_2;
+			end
 		end
 
 		// let the pipeline empty, then the next triangle, or write the tile out
@@ -973,7 +1068,7 @@ always @(posedge clk) begin
 
 		S_NEXTTILE: begin
 			ri <= 0; ntl <= 0; sv1 <= 0; sv2 <= 0; sv3 <= 0; sv4 <= 0;
-			if (nrow != 0 && tx + 1'd1 < ntx) begin
+			if ((nrow != 0 || !w9[32]) && tx + 1'd1 < ntx) begin
 				tx <= tx + 1'd1;
 				st <= S_TILESCAN;
 			end
@@ -994,9 +1089,22 @@ always @(posedge clk) begin
 
 		// ---- tell the ARM
 		S_REPORT: begin
-			ddr_addr <= CTRL + 29'd4;
+			ddr_addr <= CTRL + 29'd11;
 			ddr_burst <= 8'd1;
-			ddr_din <= {beat, done_seq};
+			ddr_din <= {k_out[23:8], k_load[23:8], k_stall[23:8], k_rast[23:8]};
+			ddr_we <= 1;
+			st <= S_RPTA;
+		end
+
+		S_RPTA: if (!ddr_busy) begin
+			ddr_we <= 0;
+			st <= S_RPTB;
+		end
+
+		S_RPTB: begin
+			ddr_addr <= CTRL + 29'd8;
+			ddr_burst <= 8'd1;
+			ddr_din <= {pixels, cycles};
 			ddr_we <= 1;
 			st <= S_RPT2;
 		end
@@ -1007,9 +1115,9 @@ always @(posedge clk) begin
 		end
 
 		S_RPT3: begin
-			ddr_addr <= CTRL + 29'd8;
+			ddr_addr <= CTRL + 29'd4;
 			ddr_burst <= 8'd1;
-			ddr_din <= {pixels, cycles};
+			ddr_din <= {beat, done_seq};
 			ddr_we <= 1;
 			st <= S_RPT4;
 		end
