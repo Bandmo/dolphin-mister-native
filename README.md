@@ -128,6 +128,11 @@ memory image `gctri` writes when built with `-DSIMDUMP`.
 
 ## Credits
 
+Built by Bandmo with Claude (Anthropic's AI model), working in Claude Code. Claude wrote most of
+the code: the ARM PowerPC translator, the Dolphin changes for MiSTer, the GCDraw FPGA core, and the
+test programs and simulator. Claude also ran the tests and measurements on a real MiSTer. Bandmo
+directed the project, supplied and set up the hardware, and tested the results on the TV.
+
 - [Dolphin](https://github.com/dolphin-emu/dolphin), GPL-2.0-or-later.
 - The hybrid ARM plus FPGA approach, the 1 GHz boost and the menu pause follow
   [DreamSTer](https://github.com/skmp/DreamSTer).
