@@ -11,7 +11,7 @@
 //   word 7 (ARM)  [31:0] clear colour, [55:32] clear depth
 //   word 8 (FPGA) last command: [31:0] clock cycles at 100 MHz, [63:32] pixels written
 //
-// Triangle record, 16 words (128 bytes). Edge i is A*x + B*y + C with x, y whole pixels;
+// Triangle record, 32 words (256 bytes). Edge i is A*x + B*y + C with x, y whole pixels;
 // a pixel is drawn when all three are >= 0. Values are given at pixel (bx0, by0) and stepped per pixel.
 //   w0 {B0,A0} w1 C0  w2 {B1,A1} w3 C1  w4 {B2,A2} w5 C2   (A, B 32-bit signed; C 64-bit signed)
 //   w6 bbox x0 [11:0] y0 [23:12] x1 [35:24] y1 [47:36] (inclusive), [48] depth test, [51:49] depth
@@ -19,6 +19,11 @@
 //   w7 z, w8 dz/dx, w9 dz/dy            (signed, 24 fraction bits; depth is 24 bits)
 //   w10..w13 {dc/dx, c} for R, G, B, A  (signed 32-bit, 16 fraction bits)
 //   w14 {dG/dy, dR/dy}  w15 {dA/dy, dB/dy}
+//   w16 texture: [31:0] address (RGBA8, rows packed), [42:32] width-1, [53:43] height-1,
+//       [55:54] wrap s, [57:56] wrap t (0 clamp, 1 repeat, 2 mirror),
+//       [59:58] mode (0 colour, 1 colour x texture, 2 texture)
+//   w17..w19 q, dq/dx, dq/dy   w20..w22 s, ds/dx, ds/dy   w23..w25 t, dt/dx, dt/dy   (16 fraction bits)
+//       texel u = (s >> 16) / (q >> 16) with 8 fraction bits, and the same for v; q >> 16 must be 1..2^31-1
 // The picture is drawn in 32x32 tiles kept on the chip, then written out. Pixels are R,G,B,A bytes.
 
 module cmdproc
@@ -43,12 +48,13 @@ module cmdproc
 assign ddr_be = 8'hFF;
 
 localparam [28:0] CTRL = 29'h06000000;   // 0x30000000 >> 3
+localparam DIVL = 24;                    // divider pipeline length
 
 localparam S_WAIT = 0, S_RD = 1, S_RDATA = 2, S_CHECK = 3, S_FILLSET = 4, S_FILL = 5,
            S_REPORT = 6, S_RPT2 = 7, S_RPT3 = 8, S_RPT4 = 9,
            S_LOADRD = 10, S_LOADDATA = 11, S_CLEAR = 12, S_SCANA = 13, S_SCANW = 14, S_SCANB = 15,
            S_TRILOAD = 16, S_RASTER = 17, S_DRAIN = 18, S_OUTPRE = 19, S_OUTSTART = 20, S_OUTRUN = 21,
-           S_NEXTTILE = 22;
+           S_NEXTTILE = 22, S_TAGCLR = 23;
 
 reg  [4:0] st;
 reg [15:0] timer;
@@ -58,9 +64,9 @@ reg [31:0] done_seq, beat, cycles, pixels;
 reg [11:0] x, y;
 reg [31:0] rowbase;
 
-// ---------------------------------------------------------------- memories
-reg [63:0] tri_mem [0:8191];   // 512 triangles x 16 words
-reg [12:0] tri_wa, tri_ra;
+// ---------------------------------------------------------------- triangle memories
+reg [63:0] tri_mem [0:16383];  // 512 triangles x 32 words
+reg [13:0] tri_wa, tri_ra;
 reg        tri_we;
 reg [63:0] tri_wd, tri_q;
 always @(posedge clk) begin
@@ -77,7 +83,7 @@ always @(posedge clk) begin
 	bb_q <= bb_mem[bb_ra];
 end
 
-// tile colour and depth, even and odd pixels apart so two pixels can leave per clock
+// ---------------------------------------------------------------- tile colour and depth (even and odd pixels apart)
 reg [31:0] col_e [0:511];
 reg [31:0] col_o [0:511];
 reg [23:0] z_e [0:511];
@@ -101,22 +107,44 @@ always @(posedge clk) begin
 	zo_q <= z_o[z_ra];
 end
 
+// ---------------------------------------------------------------- texture cache: 1024 lines of 4 words (8 texels)
+reg [63:0] tc_mem [0:4095];
+reg [17:0] tg_mem [0:1023];    // [17] valid, [16:0] line address bits 26:10
+reg [11:0] tc_wa;
+reg  [9:0] tg_wa;
+reg        tc_we, tg_we;
+reg [63:0] tc_wd;
+reg [17:0] tg_wd;
+reg [11:0] tc_ra;              // set by the pipeline (stage T2 address)
+reg [63:0] tc_q;
+reg [17:0] tg_q;
+always @(posedge clk) begin
+	if (tc_we) tc_mem[tc_wa] <= tc_wd;
+	if (tg_we) tg_mem[tg_wa] <= tg_wd;
+	tc_q <= tc_mem[tc_ra];
+	tg_q <= tg_mem[tc_ra[11:2]];
+end
+
 // ---------------------------------------------------------------- draw list state
 reg  [8:0] ntri, t;
-reg  [3:0] lw;          // word within a triangle while loading
-reg  [4:0] li;          // counter while reading a triangle from the chip memory
-wire [3:0] lword = li[3:0] - 4'd1;   // word arriving now
+reg  [4:0] lw;          // word within a triangle while loading
+reg  [5:0] li;          // counter while reading a triangle from the chip memory
+wire [4:0] lword = li[4:0] - 5'd1;   // word arriving now
 reg  [7:0] tx, ty, ntx, nty;
 reg [31:0] tilerow;     // address of the first pixel of this row of tiles
-reg  [9:0] clr;
-reg  [3:0] drain;
+reg [10:0] clr;
+reg  [5:0] drain;
 
 reg signed [31:0] A0, B0, A1, B1, A2, B2;
 reg signed [63:0] C0, C1, C2, Z0, DZX, DZY;
 reg signed [31:0] CR, CG, CB, CA, DRX, DGX, DBX, DAX, DRY, DGY, DBY, DAY;
+reg signed [63:0] Q0, DQX, DQY, S0, DSX, DSY, T0, DTX, DTY;
 reg [11:0] bx0, by0, gx0, gx1, gy1, px, py;
 reg        zen, zwr, cwr;
 reg  [2:0] zfn;
+reg [31:0] tbase;
+reg [10:0] twm, thm;
+reg  [1:0] twrs, twrt, tmode;
 
 wire [11:0] sb_x0 = bb_q[11:0];
 wire [11:0] sb_y0 = bb_q[23:12];
@@ -128,16 +156,9 @@ wire [11:0] tl_x1 = tl_x0 + 12'd31;
 wire [11:0] tl_y1 = tl_y0 + 12'd31;
 
 // ---------------------------------------------------------------- pixel pipeline
-reg        v1, v2, v3, v4, v5;
-reg [11:0] x1, y1, x2, y2, x3, y3, x4, y4, x5;
-reg [12:0] rx1, ry1;
-reg signed [63:0] ea0, eb0, ea1, eb1, ea2, eb2, zx, zy;
-reg signed [63:0] crx, cgx, cbx, cax, cry, cgy, cby, cay;
-reg signed [63:0] e0, e1, e2, zs, rs, gs, bs, as;
-reg        in4, in5;
-reg [23:0] z4, z5;
-reg [31:0] c4, c5;
-reg  [8:0] a4, a5;
+// Front part (position .. texture cache) stops while the cache fetches a line ("run" low);
+// the back part (combine, depth, write) keeps going and gets empty slots meanwhile.
+wire run;
 
 function [7:0] clamp8(input signed [63:0] v);
 	reg signed [63:0] s;
@@ -155,58 +176,172 @@ function [23:0] clamp24(input signed [63:0] v);
 	end
 endfunction
 
-wire [23:0] zold = x5[0] ? zo_q : ze_q;
+function [10:0] wrap(input signed [39:0] i, input [10:0] m, input [1:0] mode);
+	begin
+		case (mode)
+			1: wrap = i[10:0] & m;
+			2: wrap = (i[10:0] & (m + 1'd1)) ? m - (i[10:0] & m) : (i[10:0] & m);
+			default: wrap = i < 0 ? 11'd0 : i > $signed({29'd0, m}) ? m : i[10:0];
+		endcase
+	end
+endfunction
+
+function [7:0] mul8(input [7:0] a, input [7:0] b);
+	reg [16:0] p;
+	begin
+		p = a * (b + b[7]);
+		mul8 = p[15:8];
+	end
+endfunction
+
+reg        v1, v2, v3, v4;
+reg [11:0] x1, y1, x2, y2, x3, y3;
+reg [12:0] rx1, ry1;
+reg signed [63:0] ea0, eb0, ea1, eb1, ea2, eb2, zx, zy;
+reg signed [63:0] crx, cgx, cbx, cax, cry, cgy, cby, cay;
+reg signed [63:0] qx, qy, sx, sy, tx_, ty_;
+reg signed [63:0] e0, e1, e2, zs, rs, gs, bs, as, qs, ss, ts;
+// stage 4: values ready for the divider
+reg        in4;
+reg [23:0] z4;
+reg [31:0] c4;
+reg  [8:0] a4;
+reg        o4;          // odd pixel
+reg signed [47:0] sn4, tn4;
+reg signed [31:0] qd4;
+
+// the two dividers
+wire signed [47:0] uq, vq;
+lpm_divide #(.LPM_WIDTHN(48), .LPM_WIDTHD(32), .LPM_NREPRESENTATION("SIGNED"), .LPM_DREPRESENTATION("SIGNED"),
+             .LPM_PIPELINE(DIVL), .LPM_HINT("LPM_REMAINDERPOSITIVE=FALSE"))
+	div_u (.clock(clk), .clken(run), .aclr(1'b0), .numer(sn4), .denom(qd4), .quotient(uq), .remain());
+lpm_divide #(.LPM_WIDTHN(48), .LPM_WIDTHD(32), .LPM_NREPRESENTATION("SIGNED"), .LPM_DREPRESENTATION("SIGNED"),
+             .LPM_PIPELINE(DIVL), .LPM_HINT("LPM_REMAINDERPOSITIVE=FALSE"))
+	div_v (.clock(clk), .clken(run), .aclr(1'b0), .numer(tn4), .denom(qd4), .quotient(vq), .remain());
+
+// everything else rides along beside the dividers
+localparam PW = 1 + 1 + 1 + 9 + 24 + 32;
+reg [PW-1:0] dl [0:DIVL-1];
+wire [PW-1:0] dl_in = {v4, in4, o4, a4, z4, c4};
+integer di;
+always @(posedge clk) if (run) begin
+	dl[0] <= dl_in;
+	for (di = 1; di < DIVL; di = di + 1) dl[di] <= dl[di - 1];
+end
+wire [PW-1:0] dl_out = dl[DIVL-1];
+
+// stage T1: wrap; T2: address; T3: cache read; T4: hit check
+reg        vt1, vt2, vt3;
+reg [PW-2:0] pt1, pt2, pt3;
+reg [10:0] ui1, vi1;
+reg [21:0] lin2;
+reg [28:0] wa3;
+wire       tex_on = tmode != 2'd0;
+wire [28:0] wa3_n = tbase[31:2] + lin2;
+always @* tc_ra = run ? wa3_n[12:1] : wa3[12:1];
+wire       hit = tg_q == {1'b1, wa3[28:12]};
+wire       stall = vt3 && tex_on && !hit;
+assign run = !stall;
+
+// back part
+reg        vb1, vb2;
+reg        inb1, ob1, inb2, ob2;
+reg  [8:0] ab1, ab2;
+reg [23:0] zb1, zb2;
+reg [31:0] cb1, cb2;
+
+wire [23:0] zold = ob2 ? zo_q : ze_q;
 reg zpass;
 always @* begin
 	case (zfn)
 		0: zpass = 0;
-		1: zpass = z5 <  zold;
-		2: zpass = z5 == zold;
-		3: zpass = z5 <= zold;
-		4: zpass = z5 >  zold;
-		5: zpass = z5 != zold;
-		6: zpass = z5 >= zold;
+		1: zpass = zb2 <  zold;
+		2: zpass = zb2 == zold;
+		3: zpass = zb2 <= zold;
+		4: zpass = zb2 >  zold;
+		5: zpass = zb2 != zold;
+		6: zpass = zb2 >= zold;
 		default: zpass = 1;
 	endcase
 end
-wire draw5 = v5 && in5 && (!zen || zpass);
+wire draw = vb2 && inb2 && (!zen || zpass);
+
+wire [31:0] texel = wa3[0] ? tc_q[63:32] : tc_q[31:0];   // wa3[0] holds the texel within the word
+wire [31:0] cvt = pt3[31:0];
 
 always @(posedge clk) begin
-	// stage 1: pixel position
-	v1 <= (st == S_RASTER);
-	x1 <= px; y1 <= py;
-	rx1 <= {1'b0, px - bx0};
-	ry1 <= {1'b0, py - by0};
-	// stage 2: products
-	v2 <= v1; x2 <= x1; y2 <= y1;
-	ea0 <= A0 * $signed({1'b0, x1}); eb0 <= B0 * $signed({1'b0, y1});
-	ea1 <= A1 * $signed({1'b0, x1}); eb1 <= B1 * $signed({1'b0, y1});
-	ea2 <= A2 * $signed({1'b0, x1}); eb2 <= B2 * $signed({1'b0, y1});
-	zx  <= DZX * $signed(rx1);       zy  <= DZY * $signed(ry1);
-	crx <= DRX * $signed(rx1);       cry <= DRY * $signed(ry1);
-	cgx <= DGX * $signed(rx1);       cgy <= DGY * $signed(ry1);
-	cbx <= DBX * $signed(rx1);       cby <= DBY * $signed(ry1);
-	cax <= DAX * $signed(rx1);       cay <= DAY * $signed(ry1);
-	// stage 3: sums
-	v3 <= v2; x3 <= x2; y3 <= y2;
-	e0 <= ea0 + eb0 + C0;
-	e1 <= ea1 + eb1 + C1;
-	e2 <= ea2 + eb2 + C2;
-	zs <= Z0 + zx + zy;
-	rs <= CR + crx + cry;
-	gs <= CG + cgx + cgy;
-	bs <= CB + cbx + cby;
-	as <= CA + cax + cay;
-	// stage 4: inside test, clamp, read old depth
-	v4 <= v3; x4 <= x3; y4 <= y3;
-	in4 <= !e0[63] && !e1[63] && !e2[63];
-	z4 <= clamp24(zs);
-	c4 <= {clamp8(as), clamp8(bs), clamp8(gs), clamp8(rs)};
-	a4 <= {y3[4:0], x3[4:1]};
-	// stage 5: depth compare (old depth arrives now), write next clock
-	v5 <= v4; x5 <= x4; in5 <= in4; z5 <= z4; c5 <= c4; a5 <= a4;
+	if (run) begin
+		// stage 1: pixel position
+		v1 <= (st == S_RASTER);
+		x1 <= px; y1 <= py;
+		rx1 <= {1'b0, px - bx0};
+		ry1 <= {1'b0, py - by0};
+		// stage 2: products
+		v2 <= v1; x2 <= x1; y2 <= y1;
+		ea0 <= A0 * $signed({1'b0, x1}); eb0 <= B0 * $signed({1'b0, y1});
+		ea1 <= A1 * $signed({1'b0, x1}); eb1 <= B1 * $signed({1'b0, y1});
+		ea2 <= A2 * $signed({1'b0, x1}); eb2 <= B2 * $signed({1'b0, y1});
+		zx  <= DZX * $signed(rx1);       zy  <= DZY * $signed(ry1);
+		crx <= DRX * $signed(rx1);       cry <= DRY * $signed(ry1);
+		cgx <= DGX * $signed(rx1);       cgy <= DGY * $signed(ry1);
+		cbx <= DBX * $signed(rx1);       cby <= DBY * $signed(ry1);
+		cax <= DAX * $signed(rx1);       cay <= DAY * $signed(ry1);
+		qx  <= DQX * $signed(rx1);       qy  <= DQY * $signed(ry1);
+		sx  <= DSX * $signed(rx1);       sy  <= DSY * $signed(ry1);
+		tx_ <= DTX * $signed(rx1);       ty_ <= DTY * $signed(ry1);
+		// stage 3: sums
+		v3 <= v2; x3 <= x2; y3 <= y2;
+		e0 <= ea0 + eb0 + C0;
+		e1 <= ea1 + eb1 + C1;
+		e2 <= ea2 + eb2 + C2;
+		zs <= Z0 + zx + zy;
+		rs <= CR + crx + cry;
+		gs <= CG + cgx + cgy;
+		bs <= CB + cbx + cby;
+		as <= CA + cax + cay;
+		qs <= Q0 + qx + qy;
+		ss <= S0 + sx + sy;
+		ts <= T0 + tx_ + ty_;
+		// stage 4: inside test, clamp, divider inputs
+		v4 <= v3;
+		in4 <= !e0[63] && !e1[63] && !e2[63];
+		z4 <= clamp24(zs);
+		c4 <= {clamp8(as), clamp8(bs), clamp8(gs), clamp8(rs)};
+		a4 <= {y3[4:0], x3[4:1]};
+		o4 <= x3[0];
+		sn4 <= ss >>> 16;
+		tn4 <= ts >>> 16;
+		qd4 <= ($signed(qs >>> 16) < 1) ? 32'sd1 : (qs >>> 16);
+		// T1: texel position
+		vt1 <= dl_out[PW-1];
+		pt1 <= dl_out[PW-2:0];
+		ui1 <= wrap(uq >>> 8, twm, twrs);
+		vi1 <= wrap(vq >>> 8, thm, twrt);
+		// T2: texel number in the texture
+		vt2 <= vt1; pt2 <= pt1;
+		lin2 <= vi1 * (twm + 1'd1) + ui1;
+		// T3: word address; the cache is read during this stage
+		vt3 <= vt2; pt3 <= pt2;
+		wa3 <= wa3_n;   // in texels (4 bytes); [0] picks the half of a word
+	end
+
+	// back stage 1: combine with the texture; empty slot while the front is stopped
+	vb1 <= vt3 && run;
+	inb1 <= pt3[PW-2];
+	ob1 <= pt3[PW-3];
+	ab1 <= pt3[PW-4 -: 9];
+	zb1 <= pt3[55:32];
+	case (tmode)
+		1: cb1 <= {mul8(texel[31:24], cvt[31:24]), mul8(texel[23:16], cvt[23:16]),
+		           mul8(texel[15:8], cvt[15:8]), mul8(texel[7:0], cvt[7:0])};
+		2: cb1 <= texel;
+		default: cb1 <= cvt;
+	endcase
+	// back stage 2: old depth arrives; write on the next clock
+	vb2 <= vb1; inb2 <= inb1; ob2 <= ob1; ab2 <= ab1; zb2 <= zb1; cb2 <= cb1;
 end
-assign z_ra = a4;
+// cache address for the read during T3 (the word address before T3 registers it)
+assign z_ra = ab1;
 
 // ---------------------------------------------------------------- tile output read pointer
 reg  [8:0] out_idx;
@@ -216,10 +351,17 @@ wire       oacc = (st == S_OUTRUN) && ddr_we && !ddr_busy;
 wire       olast = (orow == 5'd31) && (obeat == 4'd15);
 assign out_ra = (st == S_OUTPRE) ? 9'd0 : (oacc || st == S_OUTSTART) ? out_idx + 1'd1 : out_idx;
 
+// ---------------------------------------------------------------- cache refill
+reg  [1:0] rf_st;
+reg  [1:0] rf_cnt;
+reg  [2:0] rf_wait;
+
 // ---------------------------------------------------------------- main state machine
 always @(posedge clk) begin
 	tri_we <= 0;
 	bb_we <= 0;
+	tc_we <= 0;
+	tg_we <= 0;
 
 	if (st == S_CLEAR) begin
 		c_wa <= clr[8:0]; z_wa <= clr[8:0];
@@ -227,19 +369,52 @@ always @(posedge clk) begin
 		ce_we <= 1; co_we <= 1; ze_we <= 1; zo_we <= 1;
 	end
 	else begin
-		c_wa <= a5; z_wa <= a5;
-		c_wd <= c5; z_wd <= z5;
-		ce_we <= draw5 && cwr && !x5[0];
-		co_we <= draw5 && cwr &&  x5[0];
-		ze_we <= draw5 && zen && zwr && !x5[0];
-		zo_we <= draw5 && zen && zwr &&  x5[0];
+		c_wa <= ab2; z_wa <= ab2;
+		c_wd <= cb2; z_wd <= zb2;
+		ce_we <= draw && cwr && !ob2;
+		co_we <= draw && cwr &&  ob2;
+		ze_we <= draw && zen && zwr && !ob2;
+		zo_we <= draw && zen && zwr &&  ob2;
 	end
-	if (draw5 && cwr) pixels <= pixels + 1'd1;
+	if (draw && cwr) pixels <= pixels + 1'd1;
 
 	if (st != S_WAIT && st != S_RD && st != S_RDATA && st != S_CHECK) cycles <= cycles + 1'd1;
 
+	// texture cache refill: runs while the front of the pipeline is stopped
+	case (rf_st)
+		0: if (stall) begin
+			ddr_addr <= {wa3[28:3], 3'b000} >> 1;   // line of 8 texels = 4 words
+			ddr_burst <= 8'd4;
+			ddr_rd <= 1;
+			rf_cnt <= 0;
+			rf_st <= 1;
+		end
+		1: if (!ddr_busy) begin
+			ddr_rd <= 0;
+			rf_st <= 2;
+		end
+		2: if (ddr_dout_ready) begin
+			tc_wa <= {wa3[12:3], rf_cnt};
+			tc_wd <= ddr_dout;
+			tc_we <= 1;
+			rf_cnt <= rf_cnt + 1'd1;
+			if (rf_cnt == 2'd3) begin
+				tg_wa <= wa3[12:3];
+				tg_wd <= {1'b1, wa3[28:12]};
+				tg_we <= 1;
+				rf_wait <= 0;
+				rf_st <= 3;
+			end
+		end
+		3: begin
+			rf_wait <= rf_wait + 1'd1;
+			if (rf_wait == 3'd4) rf_st <= 0;
+		end
+	endcase
+
 	if (reset) begin
 		st <= S_WAIT;
+		rf_st <= 0;
 		ddr_rd <= 0;
 		ddr_we <= 0;
 		fb_en <= 0;
@@ -295,7 +470,8 @@ always @(posedge clk) begin
 				tx <= 0; ty <= 0;
 				ntx <= w6[55:48]; nty <= w6[63:56];
 				tilerow <= w6[31:0];
-				st <= S_LOADRD;
+				clr <= 0;
+				st <= S_TAGCLR;
 			end
 			else if (w0[31:0] != done_seq && w1[33] &&
 			    w2[43:32] > w2[11:0] && w2[59:48] > w2[27:16]) begin
@@ -339,10 +515,18 @@ always @(posedge clk) begin
 			end
 		end
 
-		// ---- draw list: copy every triangle onto the chip
+		// ---- draw list: forget cached texels (the ARM may have changed them), copy the triangles in
+		S_TAGCLR: begin
+			tg_wa <= clr[9:0];
+			tg_wd <= 0;
+			tg_we <= 1;
+			clr <= clr + 1'd1;
+			if (clr == 11'd1023) st <= S_LOADRD;
+		end
+
 		S_LOADRD: begin
-			ddr_addr <= w5[31:3] + {t, 4'd0};
-			ddr_burst <= 8'd16;
+			ddr_addr <= w5[31:3] + {t, 5'd0};
+			ddr_burst <= 8'd32;
 			ddr_rd <= 1;
 			lw <= 0;
 			if (ddr_rd && !ddr_busy) begin
@@ -356,9 +540,9 @@ always @(posedge clk) begin
 			tri_wd <= ddr_dout;
 			tri_we <= 1;
 			bb_wa <= t;
-			bb_we <= (lw == 4'd6);
+			bb_we <= (lw == 5'd6);
 			lw <= lw + 1'd1;
-			if (lw == 4'd15) begin
+			if (lw == 5'd31) begin
 				if (t == ntri) begin
 					clr <= 0;
 					st <= S_CLEAR;
@@ -373,7 +557,7 @@ always @(posedge clk) begin
 		// ---- one tile
 		S_CLEAR: begin
 			clr <= clr + 1'd1;
-			if (clr == 10'd511) begin
+			if (clr == 11'd511) begin
 				t <= 0;
 				st <= S_SCANA;
 			end
@@ -393,7 +577,7 @@ always @(posedge clk) begin
 				py  <= sb_y0 > tl_y0 ? sb_y0 : tl_y0;
 				gy1 <= sb_y1 < tl_y1 ? sb_y1 : tl_y1;
 				li <= 0;
-				tri_ra <= {t, 4'd0};
+				tri_ra <= {t, 5'd0};
 				st <= S_TRILOAD;
 			end
 			else if (t == ntri) begin
@@ -408,7 +592,7 @@ always @(posedge clk) begin
 
 		S_TRILOAD: begin
 			li <= li + 1'd1;
-			tri_ra <= {t, li[3:0] + 4'd1};
+			tri_ra <= {t, li[4:0] + 5'd1};
 			if (li != 0) begin
 				case (lword)
 					0:  {B0, A0} <= tri_q;
@@ -429,16 +613,30 @@ always @(posedge clk) begin
 					12: {DBX, CB} <= tri_q;
 					13: {DAX, CA} <= tri_q;
 					14: {DGY, DRY} <= tri_q;
-					15: begin
-					    	{DAY, DBY} <= tri_q;
+					15: {DAY, DBY} <= tri_q;
+					16: begin
+					    	tbase <= tri_q[31:0]; twm <= tri_q[42:32]; thm <= tri_q[53:43];
+					    	twrs <= tri_q[55:54]; twrt <= tri_q[57:56]; tmode <= tri_q[59:58];
+					    end
+					17: Q0 <= tri_q;
+					18: DQX <= tri_q;
+					19: DQY <= tri_q;
+					20: S0 <= tri_q;
+					21: DSX <= tri_q;
+					22: DSY <= tri_q;
+					23: T0 <= tri_q;
+					24: DTX <= tri_q;
+					25: begin
+					    	DTY <= tri_q;
 					    	px <= gx0;
 					    	st <= S_RASTER;
 					    end
+					default: ;
 				endcase
 			end
 		end
 
-		S_RASTER: begin
+		S_RASTER: if (run) begin
 			if (px == gx1) begin
 				px <= gx0;
 				if (py == gy1) begin
@@ -450,10 +648,10 @@ always @(posedge clk) begin
 			else px <= px + 1'd1;
 		end
 
-		// let the pipeline finish, then the next triangle, or write the tile out
-		S_DRAIN: begin
+		// let the pipeline empty, then the next triangle, or write the tile out
+		S_DRAIN: if (run) begin
 			drain <= drain + 1'd1;
-			if (drain == 4'd8) begin
+			if (drain == DIVL + 12) begin
 				if (t == ntri) st <= S_OUTPRE;
 				else begin
 					t <= t + 1'd1;
