@@ -1,6 +1,8 @@
 # Drawing GameCube pictures on the MiSTer's FPGA
 
-Status: design, nothing built yet (18 Dec 2026).
+Status: step 1 works on a real MiSTer (18 Dec 2026). The GCDraw core in `fpga/gcdraw` (built from
+Template_MiSTer with Quartus 17.0.2 Lite) shows a 640x480 picture straight from shared DDR and fills
+rectangles on command; `fpga/test/gctest.c` checks it from the ARM. 18% of the FPGA used.
 
 ## Why
 
