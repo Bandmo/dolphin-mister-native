@@ -1,0 +1,172 @@
+// gctri: sends random shaded, depth-tested triangles to GCDraw and checks every pixel
+// against the same maths done here on the ARM. Usage: gctri [triangles] [seed] [show]
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+#define BASE 0x30000000u
+#define SIZE 0x400000u
+#define PIC 0x100000u
+#define LIST 0x300000u
+#define W 640
+#define H 480
+
+typedef struct { int64_t w[16]; } Tri;
+static volatile uint64_t* ctrl;
+static uint32_t ref[W * H], refz[W * H];
+
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+static uint32_t rnd_state;
+static uint32_t rnd(void) { rnd_state = rnd_state * 1103515245u + 12345u; return rnd_state >> 8; }
+static uint64_t pk(int64_t lo, int64_t hi) { return (uint32_t)lo | ((uint64_t)(uint32_t)hi << 32); }
+static int clamp(int64_t v, int64_t hi) { return v < 0 ? 0 : v > hi ? (int)hi : (int)v; }
+
+// vertices in 1/16 pixel; z 0..1; colours 0..255
+static int setup(Tri* T, const int vx[3], const int vy[3], const double vz[3], const double vc[3][4], int zfunc)
+{
+  int x[3] = {vx[0], vx[1], vx[2]}, y[3] = {vy[0], vy[1], vy[2]};
+  double z[3] = {vz[0], vz[1], vz[2]}, c[3][4];
+  memcpy(c, vc, sizeof c);
+  int64_t area = (int64_t)(x[1] - x[0]) * (y[2] - y[0]) - (int64_t)(y[1] - y[0]) * (x[2] - x[0]);
+  if (area == 0) return 0;
+  if (area < 0) {  // make the winding positive
+    int t; double d;
+    t = x[1]; x[1] = x[2]; x[2] = t; t = y[1]; y[1] = y[2]; y[2] = t;
+    d = z[1]; z[1] = z[2]; z[2] = d;
+    for (int k = 0; k < 4; ++k) { d = c[1][k]; c[1][k] = c[2][k]; c[2][k] = d; }
+    area = -area;
+  }
+  for (int e = 0; e < 3; ++e) {
+    int a = (e + 1) % 3, b = (e + 2) % 3;  // edge a->b, opposite vertex e
+    int64_t dx = x[b] - x[a], dy = y[b] - y[a];
+    // E(p) = dx*(py - ya) - dy*(px - xa), p = 16*pixel + 8, positive inside
+    int64_t A = -16 * dy, B = 16 * dx, C = dx * (8 - y[a]) - dy * (8 - x[a]);
+    int topleft = dy < 0 || (dy == 0 && dx > 0);
+    if (!topleft) C -= 1;
+    T->w[2 * e] = (int64_t)pk(A, B);
+    T->w[2 * e + 1] = C;
+  }
+  int minx = x[0], maxx = x[0], miny = y[0], maxy = y[0];
+  for (int i = 1; i < 3; ++i) {
+    if (x[i] < minx) minx = x[i]; if (x[i] > maxx) maxx = x[i];
+    if (y[i] < miny) miny = y[i]; if (y[i] > maxy) maxy = y[i];
+  }
+  int bx0 = clamp(minx >> 4, W - 1), bx1 = clamp(maxx >> 4, W - 1);
+  int by0 = clamp(miny >> 4, H - 1), by1 = clamp(maxy >> 4, H - 1);
+  T->w[6] = (int64_t)((uint64_t)bx0 | (uint64_t)by0 << 12 | (uint64_t)bx1 << 24 | (uint64_t)by1 << 36 |
+                      1ull << 48 | (uint64_t)zfunc << 49 | 1ull << 52 | 1ull << 53);
+  // plane gradients in pixels
+  double X[3], Y[3], ar = area / 256.0;
+  for (int i = 0; i < 3; ++i) { X[i] = x[i] / 16.0; Y[i] = y[i] / 16.0; }
+  double cx = bx0 + 0.5, cy = by0 + 0.5;
+#define PLANE(u, scale, base, ddx, ddy) do { \
+    double gx = ((u[1] - u[0]) * (Y[2] - Y[0]) - (u[2] - u[0]) * (Y[1] - Y[0])) / ar; \
+    double gy = ((u[2] - u[0]) * (X[1] - X[0]) - (u[1] - u[0]) * (X[2] - X[0])) / ar; \
+    double v = u[0] + gx * (cx - X[0]) + gy * (cy - Y[0]); \
+    base = (int64_t)(v * scale); ddx = (int64_t)(gx * scale); ddy = (int64_t)(gy * scale); } while (0)
+  double zz[3] = {z[0] * 16777215.0, z[1] * 16777215.0, z[2] * 16777215.0};
+  PLANE(zz, 16777216.0, T->w[7], T->w[8], T->w[9]);
+  int64_t cb[4], cdx[4], cdy[4];
+  for (int k = 0; k < 4; ++k) { double u[3] = {c[0][k], c[1][k], c[2][k]}; PLANE(u, 65536.0, cb[k], cdx[k], cdy[k]); }
+  for (int k = 0; k < 4; ++k) T->w[10 + k] = (int64_t)pk(cb[k], cdx[k]);
+  T->w[14] = (int64_t)pk(cdy[0], cdy[1]);
+  T->w[15] = (int64_t)pk(cdy[2], cdy[3]);
+  return 1;
+}
+
+// the same maths the FPGA does
+static void draw_ref(const Tri* T)
+{
+  int64_t A[3], B[3], C[3];
+  for (int e = 0; e < 3; ++e) { A[e] = (int32_t)T->w[2 * e]; B[e] = (int32_t)(T->w[2 * e] >> 32); C[e] = T->w[2 * e + 1]; }
+  uint64_t bb = T->w[6];
+  int bx0 = bb & 4095, by0 = bb >> 12 & 4095, bx1 = bb >> 24 & 4095, by1 = bb >> 36 & 4095;
+  int zfn = bb >> 49 & 7;
+  int64_t cb[4], cdx[4], cdy[4];
+  for (int k = 0; k < 4; ++k) { cb[k] = (int32_t)T->w[10 + k]; cdx[k] = (int32_t)(T->w[10 + k] >> 32); }
+  cdy[0] = (int32_t)T->w[14]; cdy[1] = (int32_t)(T->w[14] >> 32);
+  cdy[2] = (int32_t)T->w[15]; cdy[3] = (int32_t)(T->w[15] >> 32);
+  for (int y = by0; y <= by1; ++y)
+    for (int x = bx0; x <= bx1; ++x) {
+      int in = 1;
+      for (int e = 0; e < 3; ++e) if (A[e] * x + B[e] * y + C[e] < 0) in = 0;
+      if (!in) continue;
+      int64_t rx = x - bx0, ry = y - by0;
+      uint32_t z = clamp((T->w[7] + T->w[8] * rx + T->w[9] * ry) >> 24, 0xFFFFFF);
+      uint32_t old = refz[y * W + x];
+      int pass = zfn == 0 ? 0 : zfn == 1 ? z < old : zfn == 2 ? z == old : zfn == 3 ? z <= old :
+                 zfn == 4 ? z > old : zfn == 5 ? z != old : zfn == 6 ? z >= old : 1;
+      if (!pass) continue;
+      uint32_t col = 0;
+      for (int k = 0; k < 4; ++k) col |= (uint32_t)clamp((cb[k] + cdx[k] * rx + cdy[k] * ry) >> 16, 255) << (8 * k);
+      ref[y * W + x] = col;
+      refz[y * W + x] = z;
+    }
+}
+
+int main(int argc, char** argv)
+{
+  int n = argc > 1 ? atoi(argv[1]) : 100;
+  rnd_state = argc > 2 ? atoi(argv[2]) : 1;
+  if (n < 1 || n > 512) n = 100;
+  int fd = open("/dev/mem", O_RDWR | O_SYNC);
+  if (fd < 0) { perror("open /dev/mem"); return 1; }
+  char* m = mmap(0, SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, BASE);
+  if (m == MAP_FAILED) { perror("mmap"); return 1; }
+  ctrl = (volatile uint64_t*)m;
+  uint32_t* pic = (uint32_t*)(m + PIC);
+  volatile uint64_t* list = (volatile uint64_t*)(m + LIST);
+
+  static Tri tris[512];
+  int count = 0;
+  while (count < n) {
+    int vx[3], vy[3]; double vz[3], vc[3][4];
+    int cx = rnd() % (W * 16), cy = rnd() % (H * 16), sz = 16 * (8 + rnd() % 160);
+    for (int i = 0; i < 3; ++i) {
+      vx[i] = cx + (int)(rnd() % (2 * sz)) - sz; vy[i] = cy + (int)(rnd() % (2 * sz)) - sz;
+      if (vx[i] < 0) vx[i] = 0; if (vx[i] > W * 16 - 1) vx[i] = W * 16 - 1;
+      if (vy[i] < 0) vy[i] = 0; if (vy[i] > H * 16 - 1) vy[i] = H * 16 - 1;
+      vz[i] = (rnd() % 1000) / 1000.0;
+      for (int k = 0; k < 3; ++k) vc[i][k] = rnd() % 256;
+      vc[i][3] = 255;
+    }
+    if (setup(&tris[count], vx, vy, vz, vc, 3)) ++count;
+  }
+  for (int i = 0; i < count; ++i) for (int k = 0; k < 16; ++k) list[i * 16 + k] = tris[i].w[k];
+
+  const uint32_t clear = 0xff402010u;
+  double t0 = now();
+  for (int i = 0; i < W * H; ++i) { ref[i] = clear; refz[i] = 0xFFFFFF; }
+  for (int i = 0; i < count; ++i) draw_ref(&tris[i]);
+  double tref = now() - t0;
+
+  memset(pic, 0, W * H * 4);
+  uint32_t seq = (uint32_t)ctrl[4] + 1;
+  ctrl[5] = (uint64_t)(BASE + LIST) | (uint64_t)count << 32;
+  ctrl[6] = (uint64_t)(BASE + PIC) | (uint64_t)(W * 4) << 32 | (uint64_t)(W / 32) << 48 | (uint64_t)(H / 32) << 56;
+  ctrl[7] = clear | (uint64_t)0xFFFFFF << 32;
+  ctrl[1] = (uint64_t)(BASE + PIC) | 1ull << 32 | 1ull << 34;
+  __sync_synchronize();
+  ctrl[0] = seq;
+  t0 = now();
+  while ((uint32_t)ctrl[4] != seq && now() - t0 < 3) usleep(200);
+  double tw = now() - t0;
+  if ((uint32_t)ctrl[4] != seq) { printf("FPGA did not finish (done %u, want %u)\n", (uint32_t)ctrl[4], seq); return 1; }
+  uint64_t st = ctrl[8];
+  int bad = 0, shown = 0;
+  for (int i = 0; i < W * H; ++i)
+    if (pic[i] != ref[i]) {
+      if (shown++ < 8) printf("  pixel %d,%d: FPGA %08x, ARM %08x\n", i % W, i / W, pic[i], ref[i]);
+      ++bad;
+    }
+  printf("%d triangles: FPGA %.2f ms (%u clocks, %u pixels written), waited %.1f ms; ARM same maths %.1f ms\n",
+         count, (uint32_t)st / 1e5, (uint32_t)st, (uint32_t)(st >> 32), tw * 1e3, tref * 1e3);
+  printf("pixels that differ: %d of %d\n", bad, W * H);
+  if (!(argc > 3)) ctrl[1] = (uint64_t)(BASE + PIC) | 1ull << 32;
+  return bad != 0;
+}

@@ -110,11 +110,13 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 ///////////////////////   CLOCKS   ///////////////////////////////
 
 wire clk_sys;
+wire clk_draw;
 pll pll
 (
 	.refclk(CLK_50M),
 	.rst(0),
-	.outclk_0(clk_sys)
+	.outclk_0(clk_sys),
+	.outclk_1(clk_draw)
 );
 
 wire reset = RESET | status[0] | buttons[1];
@@ -169,11 +171,13 @@ assign VGA_B  = (!col || col == 3) ? video : 8'd0;
 // GCDraw: picture and commands through shared DDR (see rtl/cmdproc.sv)
 wire        cp_fb_en;
 wire [31:0] cp_fb_base;
-assign DDRAM_CLK = clk_sys;
+assign DDRAM_CLK = clk_draw;
+reg draw_reset1, draw_reset;
+always @(posedge clk_draw) begin draw_reset1 <= reset; draw_reset <= draw_reset1; end
 cmdproc cmdproc
 (
-	.clk(clk_sys),
-	.reset(reset),
+	.clk(clk_draw),
+	.reset(draw_reset),
 	.ddr_addr(DDRAM_ADDR),
 	.ddr_burst(DDRAM_BURSTCNT),
 	.ddr_rd(DDRAM_RD),
