@@ -10,7 +10,8 @@
 #include <unistd.h>
 
 #define BASE 0x30000000u
-#define SIZE 0x400000u
+#define SIZE 0x800000u
+#define ZB 0x400000u
 #define PIC 0x100000u
 #define LIST 0x300000u
 #define W 640
@@ -96,6 +97,16 @@ static int setup(Tri* T, const int vx[3], const int vy[3], const double vz[3], c
   return 1;
 }
 
+static int cmp(int f, uint32_t a, uint32_t b)
+{
+  return f == 0 ? 0 : f == 1 ? a < b : f == 2 ? a == b : f == 3 ? a <= b : f == 4 ? a > b : f == 5 ? a != b : f == 6 ? a >= b : 1;
+}
+static uint32_t m8(uint32_t a, uint32_t b) { return (a * (b + (b >> 7))) >> 8 & 255; }
+static uint32_t fac(int f, uint32_t other, uint32_t sa, uint32_t da)
+{
+  switch (f) { case 0: return 0; case 1: return 255; case 2: return other; case 3: return 255 - other;
+    case 4: return sa; case 5: return 255 - sa; case 6: return da; default: return 255 - da; }
+}
 static int64_t wrapc(int64_t i, int m, int mode)
 {
   if (mode == 1) return i & m;
@@ -123,9 +134,7 @@ static void draw_ref(const Tri* T)
       int64_t rx = x - bx0, ry = y - by0;
       uint32_t z = clamp((T->w[7] + T->w[8] * rx + T->w[9] * ry) >> 24, 0xFFFFFF);
       uint32_t old = refz[y * W + x];
-      int pass = zfn == 0 ? 0 : zfn == 1 ? z < old : zfn == 2 ? z == old : zfn == 3 ? z <= old :
-                 zfn == 4 ? z > old : zfn == 5 ? z != old : zfn == 6 ? z >= old : 1;
-      if (!pass) continue;
+      int pass = cmp(zfn, z, old);
       uint32_t col = 0;
       for (int k = 0; k < 4; ++k) col |= (uint32_t)clamp((cb[k] + cdx[k] * rx + cdy[k] * ry) >> 16, 255) << (8 * k);
       uint64_t tw = T->w[16];
@@ -150,8 +159,29 @@ static void draw_ref(const Tri* T)
           col = o;
         }
       }
-      ref[y * W + x] = col;
+      uint64_t ab = T->w[26];
+      if (ab >> 24 & 1) {
+        uint32_t a = col >> 24;
+        int p0 = cmp(ab & 7, a, ab >> 3 & 255), p1 = cmp(ab >> 11 & 7, a, ab >> 14 & 255), lg = ab >> 22 & 3;
+        int ap = lg == 0 ? p0 & p1 : lg == 1 ? p0 | p1 : lg == 2 ? p0 ^ p1 : !(p0 ^ p1);
+        if (!ap) continue;
+      }
+      if (!pass) continue;
       refz[y * W + x] = z;
+      if (ab >> 31 & 1) {
+        uint32_t d = ref[y * W + x], o = 0, sa = col >> 24, da = d >> 24;
+        for (int k = 0; k < 4; ++k) {
+          uint32_t sc = col >> (8 * k) & 255, dc = d >> (8 * k) & 255, v;
+          if (ab >> 32 & 1) v = dc > sc ? dc - sc : 0;
+          else {
+            uint32_t sf = fac(ab >> 25 & 7, dc, sa, da), df = fac(ab >> 28 & 7, sc, sa, da);
+            v = m8(sc, sf) + m8(dc, df); if (v > 255) v = 255;
+          }
+          o |= v << (8 * k);
+        }
+        col = o;
+      }
+      ref[y * W + x] = col;
     }
 }
 
@@ -174,7 +204,7 @@ int main(int argc, char** argv)
       int ck = ((x >> 4) ^ (y >> 4)) & 1;
       uint32_t r = ck ? 255 : x * 2, g = ck ? 255 : y * 2, b = ck ? 64 : 255 - x;
       if (x == 0 || y == 0) r = g = b = 0;
-      texbuf[y * TW + x] = 0xff000000u | b << 16 | g << 8 | r;
+      texbuf[y * TW + x] = (ck ? 0xff000000u : (uint32_t)(y * 2) << 24) | b << 16 | g << 8 | r;
     }
   for (int i = 0; i < TW * TH; ++i) texmem[i] = texbuf[i];
   texmem = texbuf;  // reference reads the cached copy
@@ -195,7 +225,15 @@ int main(int argc, char** argv)
     double vu[3], vv[3], vw[3];
     for (int i = 0; i < 3; ++i) { vu[i] = (rnd() % 4096) / 16.0 - 64; vv[i] = (rnd() % 4096) / 16.0 - 64; vw[i] = 1 + (rnd() % 300) / 100.0; }
     int mode = rnd() % 4; if (mode == 3) mode = 1;
-    if (setup(&tris[count], vx, vy, vz, vc, 3, vu, vv, vw, mode, rnd() % 3, rnd() % 3)) ++count;
+    for (int i = 0; i < 3; ++i) vc[i][3] = rnd() % 256;
+    if (setup(&tris[count], vx, vy, vz, vc, 3, vu, vv, vw, mode, rnd() % 3, rnd() % 3)) {
+      uint64_t ab = 0;
+      if (rnd() % 2) ab |= (uint64_t)(rnd() % 8) | (uint64_t)(rnd() % 256) << 3 | (uint64_t)(rnd() % 8) << 11 |
+                           (uint64_t)(rnd() % 256) << 14 | (uint64_t)(rnd() % 4) << 22 | 1ull << 24;
+      if (rnd() % 2) ab |= (uint64_t)(rnd() % 8) << 25 | (uint64_t)(rnd() % 8) << 28 | 1ull << 31 | (uint64_t)(rnd() % 4 == 0) << 32;
+      tris[count].w[26] = (int64_t)ab;
+      ++count;
+    }
   }
   for (int i = 0; i < count; ++i) for (int k = 0; k < 32; ++k) list[i * 32 + k] = tris[i].w[k];
 
@@ -205,19 +243,32 @@ int main(int argc, char** argv)
   for (int i = 0; i < count; ++i) draw_ref(&tris[i]);
   double tref = now() - t0;
 
-  memset(pic, 0, W * H * 4);
-  uint32_t seq = (uint32_t)ctrl[4] + 1;
-  ctrl[5] = (uint64_t)(BASE + LIST) | (uint64_t)count << 32;
-  ctrl[6] = (uint64_t)(BASE + PIC) | (uint64_t)(W * 4) << 32 | (uint64_t)(W / 32) << 48 | (uint64_t)(H / 32) << 56;
-  ctrl[7] = clear | (uint64_t)0xFFFFFF << 32;
-  ctrl[1] = (uint64_t)(BASE + PIC) | 1ull << 32 | 1ull << 34;
-  __sync_synchronize();
-  ctrl[0] = seq;
-  t0 = now();
-  while ((uint32_t)ctrl[4] != seq && now() - t0 < 3) usleep(200);
-  double tw = now() - t0;
-  if ((uint32_t)ctrl[4] != seq) { printf("FPGA did not finish (done %u, want %u)\n", (uint32_t)ctrl[4], seq); return 1; }
-  uint64_t st = ctrl[8];
+  // the picture and depth start in memory; the triangles go in two lists, each drawn over the last
+  uint32_t* zb = (uint32_t*)(m + ZB);
+  for (int i = 0; i < W * H; ++i) { pic[i] = clear; zb[i] = 0xFFFFFF; }
+  int half = count > 1 ? count / 2 : count;
+  uint64_t st = 0;
+  double tw = 0;
+  for (int part = 0; part < 2; ++part) {
+    int first = part ? half : 0, num = part ? count - half : half;
+    if (num <= 0) continue;
+    uint32_t seq = (uint32_t)ctrl[4] + 1;
+    ctrl[5] = (uint64_t)(BASE + LIST + first * 256) | (uint64_t)num << 32;
+    ctrl[6] = (uint64_t)(BASE + PIC) | (uint64_t)(W * 4) << 32 | (uint64_t)(W / 32) << 48 | (uint64_t)(H / 32) << 56;
+    ctrl[7] = clear | (uint64_t)0xFFFFFF << 32;
+    ctrl[9] = (uint64_t)(BASE + ZB) | 1ull << 32 | 1ull << 33;
+    ctrl[1] = (uint64_t)(BASE + PIC) | 1ull << 32 | 1ull << 34;
+    __sync_synchronize();
+    ctrl[0] = seq;
+    t0 = now();
+    while ((uint32_t)ctrl[4] != seq && now() - t0 < 3) usleep(200);
+    tw += now() - t0;
+    if ((uint32_t)ctrl[4] != seq) { printf("FPGA did not finish (done %u, want %u)\n", (uint32_t)ctrl[4], seq); return 1; }
+    st += (uint32_t)ctrl[8] + ((ctrl[8] >> 32) << 32);
+  }
+  int zbad = 0;
+  for (int i = 0; i < W * H; ++i) zbad += (zb[i] & 0xFFFFFF) != refz[i];
+  printf("depth values that differ: %d\n", zbad);
   int bad = 0, shown = 0;
   for (int i = 0; i < W * H; ++i)
     if (pic[i] != ref[i]) {

@@ -171,6 +171,8 @@ assign VGA_B  = (!col || col == 3) ? video : 8'd0;
 // GCDraw: picture and commands through shared DDR (see rtl/cmdproc.sv)
 wire        cp_fb_en;
 wire [31:0] cp_fb_base;
+wire [11:0] cp_fb_width, cp_fb_height;
+wire [13:0] cp_fb_stride;
 assign DDRAM_CLK = clk_draw;
 reg draw_reset1, draw_reset;
 always @(posedge clk_draw) begin draw_reset1 <= reset; draw_reset <= draw_reset1; end
@@ -188,14 +190,17 @@ cmdproc cmdproc
 	.ddr_dout(DDRAM_DOUT),
 	.ddr_dout_ready(DDRAM_DOUT_READY),
 	.fb_en(cp_fb_en),
-	.fb_base(cp_fb_base)
+	.fb_base(cp_fb_base),
+	.fb_width(cp_fb_width),
+	.fb_height(cp_fb_height),
+	.fb_stride(cp_fb_stride)
 );
 assign FB_EN = cp_fb_en;
 assign FB_FORMAT = 5'b00110;   // 32 bits a pixel, RGB
-assign FB_WIDTH = 12'd640;
-assign FB_HEIGHT = 12'd480;
+assign FB_WIDTH = cp_fb_width;
+assign FB_HEIGHT = cp_fb_height;
 assign FB_BASE = cp_fb_base;
-assign FB_STRIDE = 14'd0;      // rounded to 256 bytes: 2560
+assign FB_STRIDE = cp_fb_stride;
 assign FB_FORCE_BLANK = 0;
 
 reg  [26:0] act_cnt;
