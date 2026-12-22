@@ -25,8 +25,28 @@ Animal Crossing would reach about 30%. A PowerPC built in this FPGA would run at
 slower than emulating it. Realistically this board tops out around 40 to 50% in light games.
 
 The way to full speed is a faster ARM next to the FPGA, such as the DE25-Nano's Cortex-A76 cores
-(the same kind as a Raspberry Pi 5, which runs many GameCube games near full speed). The translator,
-the GCDraw core and the MiSTer plumbing here carry over to such a board. That is untested.
+(the same kind as a Raspberry Pi 5, which runs many GameCube games near full speed). The GCDraw
+core and the MiSTer plumbing here carry over to such a board; the translator would be replaced by
+Dolphin's own 64-bit ARM one. That is untested.
+
+### Would a faster ARM be enough? A Raspberry Pi 5 test
+
+To check the CPU side before buying anything, regular Dolphin (the same version, with its own 64-bit
+ARM translator) ran on a Raspberry Pi 5 on 21 December 2026, in a container limited to 3 of its 4
+cores, with drawing turned off and no speed limit. That measures only the part the DE10-Nano cannot
+speed up: running the game's own code.
+
+| Game, first 60 seconds | DE10-Nano, best case | Pi 5 (Cortex-A76, 2.4 GHz) | DE25-Nano estimate (A76 at 1.4 GHz) |
+| --- | --- | --- | --- |
+| Animal Crossing | about 30% | about 330% (286 to 467%) | about 190% |
+| Melee, title and intro | | about 1200% | |
+
+The DE25-Nano figure only scales the Pi's by clock speed (1.4 GHz, as measured on that board by
+[wolfSSL](https://www.wolfssl.com/wolfcrypt-performance-on-the-altera-agilex-5/); Intel lists the
+A76 at up to 1.8 GHz in some Agilex 5 parts). Its memory and its two fast cores, against the Pi's
+four, could pull it lower. Melee's number covers only its title and intro, not fights. So on a
+DE25-Nano the CPU should keep up, about twice over in Animal Crossing; the open question becomes
+drawing, which the FPGA would then have to do completely, since that board has no graphics chip.
 
 ![Animal Crossing drawn by the FPGA](docs/fpga-animal-crossing.png)
 
