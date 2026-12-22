@@ -9,10 +9,11 @@ GameCube's 3D pictures (see [`fpga/DESIGN.md`](fpga/DESIGN.md)).
 **This is a proof of concept, not a way to play GameCube games.** Games boot and run on a real
 MiSTer, but well below full speed, and sound is choppy because of it.
 
-> **Known problem in release v0.2-poc:** the FPGA mode (`Dolphin_GameCube_FPGA`) can freeze, or write
-> over memory it should not touch, when it is started after the MiSTer was switched on, because its
-> core acts on whatever the memory happens to hold. Use the ARM-only `Dolphin_GameCube` with that
-> release. The source here has the fix; do not mix its core or Dolphin with those of v0.2-poc.
+> **Known problem: the FPGA mode (`Dolphin_GameCube_FPGA`) can freeze the MiSTer**, which then needs a
+> power cycle. The core in release v0.2-poc can also write over memory it should not touch, because at
+> start-up it acts on whatever the memory happens to hold. The source here fixes that, but the freeze
+> still happened with the fixed core on 22 December 2026 and its cause is not known yet. Do not mix
+> this source's core or Dolphin with those of v0.2-poc.
 
 ## Where it ends up, and why it stops here
 

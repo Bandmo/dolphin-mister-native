@@ -52,7 +52,7 @@ module cmdproc
 	input             clk,
 	input             reset,
 
-	output reg [28:0] ddr_addr,
+	output     [28:0] ddr_addr,
 	output reg  [7:0] ddr_burst,
 	output reg        ddr_rd,
 	output reg        ddr_we,
@@ -71,6 +71,11 @@ module cmdproc
 
 assign ddr_be = 8'hFF;
 
+// Every access stays between 0x20000000 and 0x3fffffff, the half of the memory Linux does not use,
+// so that not even a bad command can reach Linux's memory or addresses that do not exist.
+reg [28:0] addr_r;
+assign ddr_addr = {3'b001, addr_r[25:0]};
+reg first;      // no poll yet: a command that is there already is an earlier run's, so not to be done
 localparam [31:0] MAGIC = 32'h47434457;  // "GCDW"
 localparam [28:0] CTRL = 29'h06000000;   // 0x30000000 >> 3
 localparam DIVL = 24;                    // divider pipeline length
@@ -596,10 +601,18 @@ end
 wire signed [10:0] or7 = tclamp(ir6[0], tcc[19]), og7 = tclamp(ir6[1], tcc[19]), ob7 = tclamp(ir6[2], tcc[19]);
 wire signed [10:0] oa7 = tclamp(ir6[3], tac[19]);
 reg [175:0] rn7;
+reg   [3:0] cwhich, awhich;          // which register this stage writes, one bit each; steady during a triangle
+integer     rgi;
+always @(posedge clk) begin
+	cwhich <= 4'd1 << tcc[23:22];
+	awhich <= 4'd1 << tac[23:22];
+end
 always @* begin
 	rn7 = rn6;
-	rn7[44*tcc[23:22] +: 33] = {ob7, og7, or7};
-	rn7[44*tac[23:22] + 33 +: 11] = oa7;
+	for (rgi = 0; rgi < 4; rgi = rgi + 1) begin
+		if (cwhich[rgi]) rn7[44*rgi +: 33] = {ob7, og7, or7};
+		if (awhich[rgi]) rn7[44*rgi + 33 +: 11] = oa7;
+	end
 end
 always @(posedge clk) begin
 	tv_we <= vn6 && !tlast;
@@ -750,7 +763,7 @@ always @(posedge clk) begin
 	// texture cache refill: runs while the front of the pipeline is stopped
 	case (rf_st)
 		0: if (stall) begin
-			ddr_addr <= {wa4[28:3], 3'b000} >> 1;   // line of 8 texels = 4 words
+			addr_r <= {wa4[28:3], 3'b000} >> 1;   // line of 8 texels = 4 words
 			ddr_burst <= 8'd4;
 			ddr_rd <= 1;
 			rf_cnt <= 0;
@@ -792,6 +805,7 @@ always @(posedge clk) begin
 		fb_height <= 12'd480;
 		fb_stride <= 14'd2560;
 		done_seq <= 0;
+		first <= 1;
 		beat <= 0;
 		timer <= 0;
 		cycles <= 0;
@@ -801,7 +815,7 @@ always @(posedge clk) begin
 		S_WAIT: begin
 			timer <= timer + 1'd1;
 			if (&timer[9:0]) begin
-				ddr_addr <= CTRL;
+				addr_r <= CTRL;
 				ddr_burst <= 8'd11;
 				ddr_rd <= 1;
 				rcnt <= 0;
@@ -840,7 +854,12 @@ always @(posedge clk) begin
 			beat <= beat + 1'd1;
 			cycles <= 0;
 			pixels <= 0;
+			first <= 0;
 			if (w0[63:32] != MAGIC) st <= S_REPORT;
+			else if (first) begin
+				done_seq <= w0[31:0];
+				st <= S_REPORT;
+			end
 			else if (w0[31:0] != done_seq && w1[34] && w5[47:32] != 0 && w5[47:32] <= 16'd512 &&
 			    w6[55:48] != 0 && w6[63:56] != 0) begin
 				ntri <= w5[40:32] - 1'd1;   // index of the last triangle
@@ -872,7 +891,7 @@ always @(posedge clk) begin
 
 		// ---- fill (step 1)
 		S_FILLSET: begin
-			ddr_addr <= rowbase[31:3] + x[11:1];
+			addr_r <= rowbase[31:3] + x[11:1];
 			ddr_din <= {w3[31:0], w3[31:0]};
 			ddr_burst <= 8'd1;
 			ddr_we <= 1;
@@ -909,7 +928,7 @@ always @(posedge clk) begin
 		end
 
 		S_LOADRD: begin
-			ddr_addr <= w5[31:3] + {t, 5'd0};
+			addr_r <= w5[31:3] + {t, 5'd0};
 			ddr_burst <= 8'd32;
 			ddr_rd <= 1;
 			lw <= 0;
@@ -995,11 +1014,11 @@ always @(posedge clk) begin
 			if (ddr_rd && !ddr_busy) begin
 				liss <= liss + 1'd1;
 				lissaddr <= (liss == 7'd31) ? tilebase + zdelta : lissaddr + w6[47:32];
-				ddr_addr <= ((liss == 7'd31) ? tilebase + zdelta : lissaddr + w6[47:32]) >> 3;
+				addr_r <= ((liss == 7'd31) ? tilebase + zdelta : lissaddr + w6[47:32]) >> 3;
 				if (liss == 7'd63) ddr_rd <= 0;
 			end
 			else if (!ddr_rd && liss < 7'd64) begin
-				ddr_addr <= lissaddr >> 3;
+				addr_r <= lissaddr >> 3;
 				ddr_burst <= 8'd16;
 				ddr_rd <= 1;
 			end
@@ -1013,11 +1032,11 @@ always @(posedge clk) begin
 		S_CPRD: begin
 			if (ddr_rd && !ddr_busy) begin
 				ciss <= ciss + 10'd64;
-				ddr_addr <= (csrc + {ciss + 10'd64, 3'd0}) >> 3;
+				addr_r <= (csrc + {ciss + 10'd64, 3'd0}) >> 3;
 				if (ciss + 10'd64 >= w5[9:0]) ddr_rd <= 0;
 			end
 			else if (!ddr_rd && ciss < w5[9:0]) begin
-				ddr_addr <= (csrc + {ciss, 3'd0}) >> 3;
+				addr_r <= (csrc + {ciss, 3'd0}) >> 3;
 				ddr_burst <= 8'd64;
 				ddr_rd <= 1;
 			end
@@ -1037,7 +1056,7 @@ always @(posedge clk) begin
 
 		S_CPW1: begin
 			ddr_din <= tri_q;
-			ddr_addr <= cdst >> 3;
+			addr_r <= cdst >> 3;
 			cwaddr <= cdst;
 			ddr_burst <= 8'd64;
 			ddr_we <= 1;
@@ -1054,7 +1073,7 @@ always @(posedge clk) begin
 			cwcnt <= cwcnt + 1'd1;
 			if (cwbeat == 6'd63) begin
 				cwaddr <= cwaddr + 32'd512;
-				ddr_addr <= (cwaddr + 32'd512) >> 3;
+				addr_r <= (cwaddr + 32'd512) >> 3;
 			end
 			if (cwcnt + 1'd1 == w5[9:0]) begin
 				ddr_we <= 0;
@@ -1238,7 +1257,7 @@ always @(posedge clk) begin
 
 		S_OUTSTART: begin
 			ddr_din <= owhich ? {8'd0, zo_q, 8'd0, ze_q} : {co_q, ce_q};
-			ddr_addr <= rowbase[31:3];
+			addr_r <= rowbase[31:3];
 			ddr_burst <= 8'd16;
 			ddr_we <= 1;
 			out_idx <= out_idx + 1'd1;
@@ -1252,7 +1271,7 @@ always @(posedge clk) begin
 			if (obeat == 4'd15) begin
 				orow <= orow + 1'd1;
 				rowbase <= rowbase + w6[47:32];
-				ddr_addr <= (rowbase + w6[47:32]) >> 3;
+				addr_r <= (rowbase + w6[47:32]) >> 3;
 			end
 			if (olast) begin
 				ddr_we <= 0;
@@ -1288,7 +1307,7 @@ always @(posedge clk) begin
 
 		// ---- tell the ARM
 		S_REPORT: begin
-			ddr_addr <= CTRL + 29'd11;
+			addr_r <= CTRL + 29'd11;
 			ddr_burst <= 8'd1;
 			ddr_din <= {k_out[23:8], k_load[23:8], k_stall[23:8], k_rast[23:8]};
 			ddr_we <= 1;
@@ -1301,7 +1320,7 @@ always @(posedge clk) begin
 		end
 
 		S_RPTB: begin
-			ddr_addr <= CTRL + 29'd8;
+			addr_r <= CTRL + 29'd8;
 			ddr_burst <= 8'd1;
 			ddr_din <= {pixels, cycles};
 			ddr_we <= 1;
@@ -1314,7 +1333,7 @@ always @(posedge clk) begin
 		end
 
 		S_RPT3: begin
-			ddr_addr <= CTRL + 29'd4;
+			addr_r <= CTRL + 29'd4;
 			ddr_burst <= 8'd1;
 			ddr_din <= {beat, done_seq};
 			ddr_we <= 1;

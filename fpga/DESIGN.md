@@ -21,6 +21,10 @@ meets timing at 100 MHz.
   texture coordinate divider works out exactly for each pixel.
 - Ignores the control block until word 0 carries a signature. After power-on the memory holds
   rubbish, which v0.2-poc could take for a command.
+- Takes the first signed command it sees after loading as already done. When the core is loaded a second
+  time, memory still holds the last run's command, but its triangle list has been overwritten since.
+- Every address it makes is forced into the FPGA's half of the 1 GB of memory, so a bad list cannot
+  reach Linux.
 - A scanner tests 4 pixels at a time against the three edges, skips groups outside the triangle,
   and leaves a row once it has passed the triangle; a small queue keeps texture stalls away from it.
 - Copies the finished picture to the framebuffer that MiSTer's scaler shows, so the ARM never

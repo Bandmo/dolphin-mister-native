@@ -36,7 +36,9 @@ reg [63:0] c5, c6, c7, c9, c1;
 initial begin
 	$readmemh("sim_mem.hex", mem);
 	repeat (20) @(posedge clk);
+	mem[0] = 0; mem[4] = 0;
 	reset = 0;
+	while (mem[4][63:32] == 0) @(posedge clk);   // the first poll only looks
 	f = $fopen("sim_cmds.txt", "r");
 	while (!$feof(f)) begin
 		r = $fscanf(f, "%h %h %h %h %h\n", c5, c6, c7, c9, c1);
