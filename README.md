@@ -40,13 +40,18 @@ speed up: running the game's own code.
 | --- | --- | --- | --- |
 | Animal Crossing | about 30% | about 330% (286 to 467%) | about 190% |
 | Melee, title and intro | | about 1200% | |
+| F-Zero GX (Dolphin runs it on one core) | | about 610% | about 350% |
+| Rogue Leader, lightest stretch | | about 330% | about 190% |
+| Rogue Leader, heaviest stretches | | **60 to 70%** | **about 35 to 40%** |
 
 The DE25-Nano figure only scales the Pi's by clock speed (1.4 GHz, as measured on that board by
 [wolfSSL](https://www.wolfssl.com/wolfcrypt-performance-on-the-altera-agilex-5/); Intel lists the
 A76 at up to 1.8 GHz in some Agilex 5 parts). Its memory and its two fast cores, against the Pi's
 four, could pull it lower. Melee's number covers only its title and intro, not fights. So on a
-DE25-Nano the CPU should keep up, about twice over in Animal Crossing; the open question becomes
-drawing, which the FPGA would then have to do completely, since that board has no graphics chip.
+DE25-Nano the CPU should keep up in most games, about twice over in Animal Crossing, but not in the
+heaviest: Star Wars Rogue Squadron II: Rogue Leader fell to 60 to 70% for about a third of the minute
+even on the Pi, so it would not reach full speed there. The other open question is drawing, which the
+FPGA would then have to do completely, since that board has no graphics chip.
 
 ![Animal Crossing drawn by the FPGA](docs/fpga-animal-crossing.png)
 
