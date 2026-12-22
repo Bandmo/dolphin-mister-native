@@ -26,6 +26,7 @@ typedef struct { int64_t w[32]; } Tri;
 static uint32_t* texmem;
 static volatile uint64_t* ctrl;
 static uint32_t ref[W * H], refz[W * H];
+static int16_t tev[W * H][4][4];  // shading registers of each pixel: PREV, C0, C1, C2; R G B A
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 static uint32_t rnd_state;
@@ -95,7 +96,7 @@ static int setup(Tri* T, const int vx[3], const int vy[3], const double vz[3], c
   PLANE(ss, 65536.0, T->w[20], T->w[21], T->w[22]);
   PLANE(tt, 65536.0, T->w[23], T->w[24], T->w[25]);
   T->w[16] = (int64_t)((uint64_t)(BASE + TEX) | (uint64_t)(TW - 1) << 32 | (uint64_t)(TH - 1) << 43 |
-                       (uint64_t)wrs << 54 | (uint64_t)wrt << 56 | (uint64_t)mode << 58);
+                       (uint64_t)wrs << 54 | (uint64_t)wrt << 56 | (uint64_t)(mode != 0) << 58);
   return 1;
 }
 
@@ -114,6 +115,66 @@ static int64_t wrapc(int64_t i, int m, int mode)
   if (mode == 1) return i & m;
   if (mode == 2) return (i & (m + 1)) ? m - (i & m) : (i & m);
   return i < 0 ? 0 : i > m ? m : i;
+}
+
+// one shading stage, as Dolphin's software renderer does it; returns the final colour
+static uint32_t shade(const Tri* T, int16_t R[4][4], uint32_t tex, uint32_t ras)
+{
+  uint64_t w27 = T->w[27], w28 = T->w[28];
+  uint32_t cc = w27 & 0xffffff, ac = w27 >> 24 & 0xffffff;
+  int rs = w27 >> 48 & 255, ts = w27 >> 56 & 255;
+  int t[4], r[4], k[4];
+  for (int i = 0; i < 4; ++i) {
+    t[i] = tex >> (8 * (ts >> (2 * i) & 3)) & 255;
+    r[i] = ras >> (8 * (rs >> (2 * i) & 3)) & 255;
+    k[i] = (uint32_t)w28 >> (8 * i) & 255;
+  }
+  if (w28 >> 32 & 1)
+    for (int g = 0; g < 4; ++g) for (int c = 0; c < 4; ++c) {
+      int bit = 44 * g + 11 * c, v = 0;
+      for (int b = 0; b < 11; ++b) v |= (int)((uint64_t)T->w[29 + (bit + b) / 64] >> ((bit + b) % 64) & 1) << b;
+      R[g][c] = (int16_t)(v >= 1024 ? v - 2048 : v);
+    }
+  int in[4][4];  // channel, then a b c d
+  for (int c = 0; c < 3; ++c) for (int q = 0; q < 4; ++q) {
+    int sel = cc >> (12 - 4 * q) & 15;
+    int v = sel < 8 ? R[sel >> 1][sel & 1 ? 3 : c] : sel == 8 ? t[c] : sel == 9 ? t[3] : sel == 10 ? r[c] :
+            sel == 11 ? r[3] : sel == 12 ? 255 : sel == 13 ? 128 : sel == 14 ? k[c] : 0;
+    in[c][q] = q < 3 ? v & 255 : v;
+  }
+  for (int q = 0; q < 4; ++q) {
+    int sel = ac >> (13 - 3 * q) & 7;
+    int v = sel < 4 ? R[sel][3] : sel == 4 ? t[3] : sel == 5 ? r[3] : sel == 6 ? k[3] : 0;
+    in[3][q] = q < 3 ? v & 255 : v;
+  }
+  int res[4];
+  static const int biasv[4] = {0, 128, -128, 0}, ls[4] = {0, 1, 2, 0};
+  for (int c = 0; c < 4; ++c) {
+    uint32_t m = c < 3 ? cc : ac;
+    int bias = m >> 16 & 3, op = m >> 18 & 1, cl = m >> 19 & 1, sc = m >> 20 & 3, v;
+    int a = in[c][0], b = in[c][1], cv = in[c][2], d = in[c][3];
+    if (bias != 3) {
+      int c2 = cv + (cv >> 7);
+      int tmp = (a * (256 - c2) + b * c2) << ls[sc];
+      tmp += sc == 3 ? 0 : op ? 127 : 128;
+      if (c < 3) { tmp >>= 8; if (op) tmp = -tmp; } else tmp = op ? -tmp >> 8 : tmp >> 8;
+      v = (d + biasv[bias]) * (1 << ls[sc]) + tmp;
+      if (sc == 3) v >>= 1;
+    } else {
+      uint32_t x, y;
+      if (sc == 3) x = a, y = b;
+      else {
+        x = in[0][0]; y = in[0][1];
+        if (sc >= 1) x |= in[1][0] << 8, y |= in[1][1] << 8;
+        if (sc == 2) x |= in[2][0] << 16, y |= in[2][1] << 16;
+      }
+      v = d + ((op ? x == y : x > y) ? cv : 0);
+    }
+    res[c] = cl ? (v < 0 ? 0 : v > 255 ? 255 : v) : (v < -1024 ? -1024 : v > 1023 ? 1023 : v);
+  }
+  for (int c = 0; c < 3; ++c) R[cc >> 22 & 3][c] = (int16_t)res[c];
+  R[ac >> 22 & 3][3] = (int16_t)res[3];
+  return (res[0] & 255) | (res[1] & 255) << 8 | (res[2] & 255) << 16 | (uint32_t)(res[3] & 255) << 24;
 }
 
 // the same maths the FPGA does
@@ -140,8 +201,8 @@ static void draw_ref(const Tri* T)
       uint32_t col = 0;
       for (int k = 0; k < 4; ++k) col |= (uint32_t)clamp((cb[k] + cdx[k] * rx + cdy[k] * ry) >> 16, 255) << (8 * k);
       uint64_t tw = T->w[16];
-      int mode = tw >> 58 & 3;
-      if (mode) {
+      uint32_t tex = 0xffffffffu;
+      if (tw >> 58 & 1) {
         int64_t q = (T->w[17] + T->w[18] * rx + T->w[19] * ry) >> 16;
         if (q < 1) q = 1;
         q = (int32_t)q;
@@ -150,17 +211,12 @@ static void draw_ref(const Tri* T)
         int64_t ui = (s / q) >> 8, vi = (t / q) >> 8;
         int wm = tw >> 32 & 2047, hm = tw >> 43 & 2047;
         ui = wrapc(ui, wm, tw >> 54 & 3); vi = wrapc(vi, hm, tw >> 56 & 3);
-        uint32_t tex = texmem[vi * (wm + 1) + ui];
-        if (mode == 2) col = tex;
-        else {
-          uint32_t o = 0;
-          for (int k = 0; k < 4; ++k) {
-            uint32_t a = tex >> (8 * k) & 255, b = col >> (8 * k) & 255;
-            o |= ((a * (b + (b >> 7))) >> 8 & 255) << (8 * k);
-          }
-          col = o;
-        }
+        tex = texmem[vi * (wm + 1) + ui];
       }
+      col = shade(T, tev[y * W + x], tex, col);
+      if (!(T->w[28] >> 33 & 1)) continue;   // not the last stage
+      int early = T->w[28] >> 34 & 1;
+      if (early && pass) refz[y * W + x] = z;
       uint64_t ab = T->w[26];
       if (ab >> 24 & 1) {
         uint32_t a = col >> 24;
@@ -183,7 +239,9 @@ static void draw_ref(const Tri* T)
         }
         col = o;
       }
-      ref[y * W + x] = col;
+      uint64_t wm8 = T->w[28] >> 35;
+      uint32_t oa = ref[y * W + x], na = wm8 & 1 ? oa >> 24 : wm8 >> 2 & 1 ? wm8 >> 3 & 255 : col >> 24;
+      ref[y * W + x] = na << 24 | ((wm8 >> 1 & 1 ? oa : col) & 0xffffff);
     }
 }
 
@@ -217,7 +275,7 @@ int main(int argc, char** argv)
   texmem = texbuf;  // reference reads the cached copy
 
   static Tri tris[512];
-  int count = 0;
+  int count = 0, half = 0;
   while (count < n) {
     int vx[3], vy[3]; double vz[3], vc[3][4];
     int cx = rnd() % (W * 16), cy = rnd() % (H * 16), sz = 16 * (8 + rnd() % 160);
@@ -229,7 +287,11 @@ int main(int argc, char** argv)
       for (int k = 0; k < 3; ++k) vc[i][k] = rnd() % 256;
       vc[i][3] = 255;
     }
+    int stages = 1 + rnd() % 4;
+    if (count + stages > n) stages = n - count;
+    for (int sg = 0; sg < stages; ++sg) {
     double vu[3], vv[3], vw[3];
+    for (int i = 0; i < 3; ++i) for (int k = 0; k < 3; ++k) vc[i][k] = rnd() % 256;
     for (int i = 0; i < 3; ++i) { vu[i] = (rnd() % 4096) / 16.0 - 64; vv[i] = (rnd() % 4096) / 16.0 - 64; vw[i] = 1 + (rnd() % 300) / 100.0; }
     int mode = rnd() % 4; if (mode == 3) mode = 1;
     for (int i = 0; i < 3; ++i) vc[i][3] = rnd() % 256;
@@ -239,7 +301,22 @@ int main(int argc, char** argv)
                            (uint64_t)(rnd() % 256) << 14 | (uint64_t)(rnd() % 4) << 22 | 1ull << 24;
       if (rnd() % 2) ab |= (uint64_t)(rnd() % 8) << 25 | (uint64_t)(rnd() % 8) << 28 | 1ull << 31 | (uint64_t)(rnd() % 4 == 0) << 32;
       tris[count].w[26] = (int64_t)ab;
+      uint32_t cc = rnd() & 0xffff, ac = rnd() & 0xffff;
+      cc |= (rnd() & 0xff) << 16; ac |= (rnd() & 0xff) << 16;
+      if (rnd() % 3) cc |= 8 << 16, ac |= 8 << 16;
+      tris[count].w[27] = (int64_t)(cc | (uint64_t)ac << 24 | (uint64_t)(rnd() % 2 ? 0xe4 : rnd() & 255) << 48 |
+                                    (uint64_t)(rnd() % 2 ? 0xe4 : rnd() & 255) << 56);
+      tris[count].w[28] = (int64_t)((uint64_t)(rnd() & 0xffff) | (uint64_t)(rnd() & 0xffff) << 16 |
+                                    (uint64_t)(sg == 0) << 32 | (uint64_t)(sg == stages - 1) << 33 |
+                                    (uint64_t)(rnd() % 4 == 0) << 34 | (uint64_t)(rnd() % 6 == 0) << 35 |
+                                    (uint64_t)(rnd() % 8 == 0) << 36 | (uint64_t)(rnd() % 6 == 0) << 37 |
+                                    (uint64_t)(rnd() & 255) << 38);
+      for (int i = 0; i < 3; ++i)
+        tris[count].w[29 + i] = (int64_t)((uint64_t)(rnd() & 0xffff) | (uint64_t)(rnd() & 0xffff) << 16 |
+                                          (uint64_t)(rnd() & 0xffff) << 32 | (uint64_t)(rnd() & 0xffff) << 48);
+      if (sg == stages - 1 && count < n / 2) half = count + 1;
       ++count;
+    } else break;
     }
   }
   for (int i = 0; i < count; ++i) for (int k = 0; k < 32; ++k) list[i * 32 + k] = tris[i].w[k];
@@ -255,7 +332,7 @@ int main(int argc, char** argv)
   // CLEARMODE=1: memory starts as rubbish, and the first list clears every tile itself
   int clearmode = getenv("CLEARMODE") != NULL;
   for (int i = 0; i < W * H; ++i) { pic[i] = clearmode ? 0x5a5a5a5a : clear; zb[i] = clearmode ? 0x123456 : 0xFFFFFF; }
-  int half = count > 1 ? count / 2 : count;
+  if (half == 0 || count == 1) half = count;
   uint64_t st = 0;
   double tw = 0;
 #ifdef SIMDUMP
@@ -288,7 +365,7 @@ int main(int argc, char** argv)
     ctrl[9] = (uint64_t)(BASE + ZB) | (uint64_t)!(clearmode && part == 0) << 32 | 1ull << 33;
     ctrl[1] = (uint64_t)(BASE + PIC) | 1ull << 32 | 1ull << 34;
     __sync_synchronize();
-    ctrl[0] = seq;
+    ctrl[0] = seq | (uint64_t)0x47434457 << 32;
     t0 = now();
     while ((uint32_t)ctrl[4] != seq && now() - t0 < 3) usleep(200);
     tw += now() - t0;

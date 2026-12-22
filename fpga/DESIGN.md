@@ -1,9 +1,9 @@
 # Drawing GameCube pictures on the MiSTer's FPGA
 
-Status, 18 Dec 2026: steps 1 to 3 and part of 4 work on a real MiSTer, and the project stops here
-as a proof of concept (see the README for why). The GCDraw core in `fpga/gcdraw` (Quartus 17.0.2
-Lite, Template_MiSTer) uses 33% of the FPGA's logic, 32% of its block memory and 88% of its DSPs,
-at 100 MHz.
+Status, 22 Dec 2026: steps 1 to 4 work on a real MiSTer, as a proof of concept (see the README for
+why it cannot reach full speed). The GCDraw core in `fpga/gcdraw` (Quartus 17.0.2 Lite,
+Template_MiSTer) uses 37% of the FPGA's logic, about 36% of its block memory and 89% of its DSPs, and
+meets timing at 100 MHz.
 
 ## What the core does
 
@@ -12,8 +12,15 @@ at 100 MHz.
   every triangle touching it is drawn, and the tile is stored again.
 - Per pixel: edge test, depth (24 bit, all 8 GX compares), Gouraud colour, perspective-correct
   texture coordinates (two pipelined dividers), wrap/clamp/mirror, a 1024-line texture cache,
-  colour-times-texture or texture, alpha test (both compares, all 4 ways of joining them) and
-  blending (GX factors, subtract). One pixel a clock.
+  every TEV stage, alpha test (both compares, all 4 ways of joining them) and
+  blending (GX factors, subtract), and separate colour, alpha and fixed-alpha writes. One pixel a clock.
+- TEV stages are passes: each stage is a record of its own that goes over the triangle again. The
+  shading registers of each pixel wait in a 1024 x 176 bit memory in between, and only the last pass
+  does the alpha test, depth and blending. A triangle's passes must be in one list.
+- Fog is one more pass. Its strength is a 1024-texel texture, looked up at A / (B - z) - C, which the
+  texture coordinate divider works out exactly for each pixel.
+- Ignores the control block until word 0 carries a signature. After power-on the memory holds
+  rubbish, which v0.2-poc could take for a command.
 - A scanner tests 4 pixels at a time against the three edges, skips groups outside the triangle,
   and leaves a row once it has passed the triangle; a small queue keeps texture stalls away from it.
 - Copies the finished picture to the framebuffer that MiSTer's scaler shows, so the ARM never
@@ -33,7 +40,7 @@ records, uploads each texture once, and turns EFB-to-picture copies into the cor
 
 ## Not done
 
-More TEV stages, fog, indirect textures, EFB copies into textures done on the FPGA (they come back to
+Bilinear filtering, indirect and depth textures, logic operations, fog range adjustment, EFB copies into textures done on the FPGA (they come back to
 the ARM today), and 2 pixels a clock. None of these would lift the ceiling: the ARM translating the
 PowerPC code is the limit on this board.
 
@@ -41,7 +48,8 @@ PowerPC code is the limit on this board.
 
 `fpga/test/gctri.c` draws random triangles with every feature on the board and compares colour and
 depth with the same maths on the ARM. `fpga/sim` runs the RTL in Icarus Verilog on the same
-memory image. Quartus 17 builds a wire that is used before its register is declared without
+memory image; `boot_tb.sv` there starts the core with random memory and counts accesses outside the
+control block. Quartus 17 builds a wire that is used before its register is declared without
 complaint, but builds the wrong logic; compile with Icarus first.
 
 ## Why (the original plan)

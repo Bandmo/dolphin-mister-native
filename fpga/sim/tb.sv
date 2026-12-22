@@ -41,7 +41,7 @@ initial begin
 	while (!$feof(f)) begin
 		r = $fscanf(f, "%h %h %h %h %h\n", c5, c6, c7, c9, c1);
 		if (r == 5) begin
-			mem[5] = c5; mem[6] = c6; mem[7] = c7; mem[9] = c9; mem[1] = c1; mem[10] = 0; mem[0] = seq;
+			mem[5] = c5; mem[6] = c6; mem[7] = c7; mem[9] = c9; mem[1] = c1; mem[10] = 0; mem[0] = {32'h47434457, seq[31:0]};
 			start = cyc;
 			while (mem[4][31:0] != seq) begin
 				@(posedge clk);

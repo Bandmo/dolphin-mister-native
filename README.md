@@ -9,6 +9,11 @@ GameCube's 3D pictures (see [`fpga/DESIGN.md`](fpga/DESIGN.md)).
 **This is a proof of concept, not a way to play GameCube games.** Games boot and run on a real
 MiSTer, but well below full speed, and sound is choppy because of it.
 
+> **Known problem in release v0.2-poc:** the FPGA mode (`Dolphin_GameCube_FPGA`) can freeze, or write
+> over memory it should not touch, when it is started after the MiSTer was switched on, because its
+> core acts on whatever the memory happens to hold. Use the ARM-only `Dolphin_GameCube` with that
+> release. The source here has the fix; do not mix its core or Dolphin with those of v0.2-poc.
+
 ## Where it ends up, and why it stops here
 
 Measured on 18 December 2026, the first 90 seconds from boot, both cores, 1 GHz, `LOWRES=1`:
@@ -17,6 +22,10 @@ Measured on 18 December 2026, the first 90 seconds from boot, both cores, 1 GHz,
 | --- | --- | --- |
 | Animal Crossing | 11% | 26% |
 | Luigi's Mansion | 25% | 52 to 55% (38% in heavier scenes) |
+
+On 22 December the core gained all TEV stages and fog, so it draws much more for each picture. In
+shorter single runs the speed stayed about the same: Animal Crossing 26% (first 85 seconds), Luigi's
+Mansion 58% (first 80 seconds) and 40% (first 130 seconds, which includes the heavy mansion exterior).
 
 Drawing on the FPGA roughly doubles the speed. It does not make games playable, and on this board
 nothing will: what is left is the ARM translating the GameCube's PowerPC code, and a 1 GHz
@@ -57,15 +66,19 @@ FPGA would then have to do completely, since that board has no graphics chip.
 
 ### Drawing on the FPGA (`Dolphin_GameCube_FPGA`), experimental
 
-The GCDraw core draws textured, shaded, depth-tested triangles with alpha test and blending, in
-32x32 tiles, at 100 MHz, and shows the finished picture through MiSTer's own scaler. Each change
+The GCDraw core draws textured, depth-tested triangles with every TEV (shading) stage, fog,
+alpha test and blending, in 32x32 tiles, at 100 MHz, and shows the finished picture through MiSTer's own scaler. Each change
 is checked against the same maths on the ARM, pixel for pixel, on the board and in a simulator.
 
-What it does not do yet, so some scenes draw wrong: more than the first TEV (shading) stage, fog,
-indirect textures, and effects that copy the picture into a texture. Luigi's Mansion's forest draws
-correctly; the mansion outside is washed out and striped:
+The intros of Luigi's Mansion and Animal Crossing now look like the ARM's own pictures, apart from
+blockier textures. Release v0.2-poc drew the mansion washed out and striped, and mixed up the colours
+of lit surfaces in both games. Only these two games have been looked at.
 
-![Correct](docs/fpga-luigi-forest.png) ![Wrong: fog and later TEV stages missing](docs/fpga-luigi-mansion-wrong.png)
+![Luigi's Mansion, forest](docs/fpga-luigi-forest.png) ![Luigi's Mansion, outside](docs/fpga-luigi-mansion.png)
+
+What it does not do yet, so other scenes may draw wrong: smooth (bilinear) texture filtering, indirect
+textures, depth textures, logic operations, and fog range adjustment. Effects that copy the picture into
+a texture still go through the ARM.
 
 ### ARM only (`Dolphin_GameCube`)
 

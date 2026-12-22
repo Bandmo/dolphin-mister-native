@@ -4163,10 +4163,10 @@ index a4e9d43..acb0add 100644
  }
 diff --git a/Source/Core/VideoBackends/Software/FastFpga.inl b/Source/Core/VideoBackends/Software/FastFpga.inl
 new file mode 100644
-index 0000000..fdd4b50
+index 0000000..737b87b
 --- /dev/null
 +++ b/Source/Core/VideoBackends/Software/FastFpga.inl
-@@ -0,0 +1,502 @@
+@@ -0,0 +1,756 @@
 +// Drawing on the MiSTer's FPGA (the GCDraw core). Set DOLPHIN_FPGA=1 with the core loaded.
 +// Every triangle and EFB clear goes to the FPGA as a record in a draw list; the EFB lives in
 +// shared memory and comes back to the ARM only when Dolphin needs to read it.
@@ -4189,7 +4189,11 @@ index 0000000..fdd4b50
 +constexpr u32 LIST_TRIS = 512;
 +constexpr u32 NUM_LISTS = 4;
 +constexpr u32 EFB_OFF = 0x1c0000;
-+constexpr u32 TEX_OFF = 0x320000;
++constexpr u64 SIGNATURE = 0x47434457ull << 32;  // the core ignores the control block without it
++constexpr u32 FOG_OFF = 0x320000;  // a row of 1024 fog strengths for each fog type, then a black texel
++constexpr u32 FOG_SIZE = 1024;
++constexpr u32 BLACK_OFF = FOG_OFF + 8 * FOG_SIZE * 4;
++constexpr u32 TEX_OFF = BLACK_OFF + 64;
 +constexpr u32 STRIDE = EFB_WIDTH * 4;
 +constexpr u32 TILES_X = EFB_WIDTH / 32, TILES_Y = (EFB_HEIGHT + 31) / 32;
 +
@@ -4253,8 +4257,17 @@ index 0000000..fdd4b50
 +  std::memset(s_fb + EFB_OFF, 0, STRIDE * TILES_Y * 32);
 +  for (u32 i = 0; i < EFB_WIDTH * TILES_Y * 32; ++i)
 +    reinterpret_cast<volatile u32*>(s_mem + DEPTH_OFF)[i] = 0xffffff;
++  for (u32 type = 0; type < 8; ++type)
++    for (u32 i = 0; i < FOG_SIZE; ++i)
++    {
++      // The core turns c into c + (c >> 7), so this gives the exact strength out of 256.
++      const u32 level = FogCurve::Evaluate(FogType(type), (i + 0.5f) / FOG_SIZE);
++      reinterpret_cast<u32*>(s_fb + FOG_OFF)[type * FOG_SIZE + i] = (level < 128 ? level : level - 1) * 0x01010101u;
++    }
++  std::memset(s_fb + BLACK_OFF, 0, 64);
 +  s_ctrl[10] = 640 | 480u << 16 | u64(2560) << 32;
 +  s_ctrl[1] = s_fb_phys | 1ull << 32;
++  s_ctrl[0] = s_seq | SIGNATURE;  // (not a new number, so no command)
 +  std::fprintf(stderr, "FPGA: drawing on the GCDraw core (shared memory at 0x%08x)\n", s_fb_phys);
 +  return true;
 +}
@@ -4348,16 +4361,17 @@ index 0000000..fdd4b50
 +  s_pend_clear = false;
 +  s_ctrl[1] = s_fb_phys | 1ull << 32 | 1ull << 34;
 +  __sync_synchronize();
-+  s_ctrl[0] = ++s_seq;
++  s_ctrl[0] = ++s_seq | SIGNATURE;
 +  s_busy = true;
 +  ++s_lists;
 +  s_list = (s_list + 1) % NUM_LISTS;
 +  s_count = 0;
 +}
 +
-+static Record& NewRecord(s32 top, s32 bottom)
++// The shading stages of a triangle must stay together in one list: the first asks for room for all.
++static Record& NewRecord(s32 top, s32 bottom, u32 room = 1)
 +{
-+  if (s_count == LIST_TRIS)
++  if (s_count + room > LIST_TRIS)
 +    Submit();
 +  s_dirty_top = std::min(s_dirty_top, top);
 +  s_dirty_bottom = std::max(s_dirty_bottom, bottom);
@@ -4391,6 +4405,7 @@ index 0000000..fdd4b50
 +};
 +static std::map<const Texture*, Uploaded> s_uploaded;
 +static u32 s_tex_top = TEX_OFF;
++static u32 s_tex_generation = 0;  // counts the times the texture memory was started again
 +
 +static u32 Upload(const Texture* tex, u32 level)
 +{
@@ -4411,6 +4426,7 @@ index 0000000..fdd4b50
 +    Submit();
 +    WaitIdle();
 +    s_uploaded.clear();
++    ++s_tex_generation;
 +    s_tex_top = TEX_OFF;
 +    it = s_uploaded.insert_or_assign(tex, Uploaded{tex->hash, {}}).first;
 +    if (bytes > s_fb_size - TEX_OFF)
@@ -4440,12 +4456,292 @@ index 0000000..fdd4b50
 +  *dy = Fix(s.dfdy, scale);
 +}
 +
-+static bool UsesRas(const TevStageCombiner::ColorCombiner& cc)
++// What the records of every triangle of a batch share: one pass for each shading stage, and one for fog.
++struct Pass
 +{
-+  for (const TevColorArg a : {TevColorArg(cc.a), TevColorArg(cc.b), TevColorArg(cc.c), TevColorArg(cc.d)})
-+    if (a == TevColorArg::RasColor || a == TevColorArg::RasAlpha)
-+      return true;
-+  return false;
++  s64 w27, w28;
++  enum : u8
++  {
++    PLAIN,
++    TEXTURED,
++    BLACK,
++    FOG
++  } kind;
++  const Texture* tex;
++  u8 texmap, coord;
++  s8 channel;   // vertex colour, or -1 for none
++  s8 tex_from;  // an earlier pass with the same texture and coordinate, or -1
++};
++struct Batch
++{
++  u32 number = 0;
++  bool valid = false;
++  u32 passes;
++  Pass pass[17];
++  s64 w26, regs[3];
++  bool zen, zwrite, cwrite;
++  u32 zfunc;
++};
++static Batch s_now;
++
++static u32 Swizzle(u32 table)
++{
++  const auto swap = bpmem.tevksel.GetSwapTable(table);
++  return u32(swap[ColorChannel::Red]) | u32(swap[ColorChannel::Green]) << 2 |
++         u32(swap[ColorChannel::Blue]) << 4 | u32(swap[ColorChannel::Alpha]) << 6;
++}
++
++static void SetupPasses()
++{
++  Batch& B = s_now;
++  B.number = s_batch;
++  B.valid = true;
++  const u32 stages = bpmem.genMode.numtevstages + 1;
++  const u32 coords = bpmem.genMode.numtexgens;
++  const bool rgba6 = bpmem.zcontrol.pixel_format == PixelFormat::RGBA6_Z24;
++  const bool fog = bpmem.fog.c_proj_fsel.fsel != FogType::Off;
++  B.passes = stages + fog;
++  for (u32 n = 0; n < stages; ++n)
++  {
++    Pass& P = B.pass[n];
++    const auto& cc = bpmem.combiners[n].colorC;
++    const auto& ac = bpmem.combiners[n].alphaC;
++    const TwoTevStageOrders& order = bpmem.tevorders[n >> 1];
++    const int odd = n & 1;
++    // The low 4 bits of the alpha register choose the swap tables.
++    P.w27 = s64(u64(cc.hex & 0xffffff) | u64(ac.hex & 0xffffff) << 24 | u64(Swizzle(ac.rswap)) << 48 |
++                u64(Swizzle(ac.tswap)) << 56);
++    const KonstSel kc = bpmem.tevksel.GetKonstColor(n), ka = bpmem.tevksel.GetKonstAlpha(n);
++    P.w28 = s64(u64(KonstValue(kc, 0) & 255) | u64(KonstValue(kc, 1) & 255) << 8 |
++                u64(KonstValue(kc, 2) & 255) << 16 | u64(KonstValue(ka, 3) & 255) << 24);
++    const RasColorChan channel = order.getColorChan(odd);
++    P.channel = channel == RasColorChan::Color0 ? 0 : channel == RasColorChan::Color1 ? 1 : -1;
++    P.kind = Pass::PLAIN;
++    P.tex = nullptr;
++    P.tex_from = -1;
++    if (order.getEnable(odd))
++    {
++      P.texmap = u8(order.getTexMap(odd));
++      P.coord = order.getTexCoord(odd) >= coords ? 0 : u8(order.getTexCoord(odd));
++      P.kind = coords == 0 ? Pass::BLACK : Pass::TEXTURED;
++      if (coords != 0)
++      {
++        P.tex = GetTexture(P.texmap);
++        if (!P.tex)
++          P.kind = Pass::PLAIN;
++        for (u32 m = 0; m < n && P.tex; ++m)
++          if (B.pass[m].kind == Pass::TEXTURED && B.pass[m].texmap == P.texmap && B.pass[m].coord == P.coord)
++          {
++            P.tex_from = s8(m);
++            break;
++          }
++      }
++    }
++  }
++  if (fog)
++  {
++    // Fog strength as a texture: out = lerp(colour, fog colour, texel alpha), alpha unchanged
++    Pass& P = B.pass[stages];
++    const u32 cdest = u32(bpmem.combiners[stages - 1].colorC.dest.Value());
++    const u32 adest = u32(bpmem.combiners[stages - 1].alphaC.dest.Value());
++    const u32 cc = 15 | 9 << 4 | 14 << 8 | (cdest * 2) << 12 | 1 << 19;
++    const u32 ac = 7 << 4 | 7 << 7 | 7 << 10 | adest << 13 | 1 << 19;
++    P.w27 = s64(u64(cc) | u64(ac) << 24 | 0xe4e4ull << 48);
++    P.w28 = s64(u64(bpmem.fog.color.r.Value()) | u64(bpmem.fog.color.g.Value()) << 8 |
++                u64(bpmem.fog.color.b.Value()) << 16);
++    P.kind = Pass::FOG;
++    P.tex = nullptr;
++    P.tex_from = -1;
++    P.channel = -1;
++  }
++  const auto& bm = bpmem.blendmode;
++  B.pass[0].w28 |= s64(1ull << 32);
++  B.pass[B.passes - 1].w28 |=
++      s64(1ull << 33 | u64(bpmem.GetEmulatedZ() == EmulatedZ::Early) << 34 | u64(!bm.alpha_update) << 35 |
++          u64(!bm.color_update) << 36 | u64(bpmem.dstalpha.enable) << 37 | u64(bpmem.dstalpha.alpha.Value()) << 38);
++  // The shading registers before the first stage
++  const auto& colors = Core::System::GetInstance().GetPixelShaderManager().constants.colors;
++  u64 regs[3] = {};
++  for (u32 i = 0; i < 16; ++i)
++  {
++    const u64 v = u32(colors[i / 4][i % 4]) & 0x7ff;
++    const u32 bit = i * 11;
++    regs[bit / 64] |= v << (bit % 64);
++    if (bit % 64 > 53)
++      regs[bit / 64 + 1] |= v >> (64 - bit % 64);
++  }
++  for (int i = 0; i < 3; ++i)
++    B.regs[i] = s64(regs[i]);
++  // Alpha test and blending. Without alpha in the EFB, the old alpha counts as 1.
++  const u64 at = bpmem.alpha_test.hex, bh = bm.hex;
++  u64 sf = bh >> 8 & 7, df = bh >> 5 & 7;
++  if (!rgba6)
++  {
++    sf = sf == 6 ? 1 : sf == 7 ? 0 : sf;
++    df = df == 6 ? 1 : df == 7 ? 0 : df;
++  }
++  B.w26 = s64((at >> 16 & 7) | (at & 255) << 3 | (at >> 19 & 7) << 11 | (at >> 8 & 255) << 14 |
++              (at >> 22 & 3) << 22 | 1ull << 24 | sf << 25 | df << 28 | (bh & 1) << 31 | (bh >> 11 & 1) << 32);
++  B.zen = bpmem.zmode.test_enable;
++  B.zfunc = u32(CompareMode(bpmem.zmode.func));
++  B.zwrite = bpmem.zmode.update_enable;
++  B.cwrite = bm.color_update || (bm.alpha_update && rgba6);
++}
++
++struct Bounds
++{
++  s32 x0, y0, x1, y1;
++  // The range of a plane over the triangle: no wider than over its box, nor than over its corners.
++  void Range(const Slope& p, double a, double b, double c, double* low, double* high) const
++  {
++    double bl = 1e300, bh = -1e300;
++    for (const s32 x : {x0, x1})
++      for (const s32 y : {y0, y1})
++      {
++        const double q = PlaneAt(p, x, y);
++        bl = std::min(bl, q);
++        bh = std::max(bh, q);
++      }
++    *low = std::max(bl, std::min({a, b, c}));
++    *high = std::min(bh, std::max({a, b, c}));
++  }
++};
++
++static void TexWords(Record& R, u32 addr, u32 width, u32 height, u32 wrap_s, u32 wrap_t)
++{
++  R.w[16] = s64(u64(addr) | u64(width - 1) << 32 | u64(height - 1) << 43 | u64(wrap_s & 3) << 54 |
++                u64(wrap_t & 3) << 56 | 1ull << 58);
++}
++
++static void SetTexture(Record& R, const Pass& P, const Bounds& box, const OutputVertexData* v0,
++                       const OutputVertexData* v1, const OutputVertexData* v2, const Slope& ws,
++                       const Slope (&ts)[8][3])
++{
++  R.w[16] = 0;
++  const Texture* tex = P.tex;
++  const u32 coord = P.coord;
++  const s32 x0 = box.x0, y0 = box.y0, x1 = box.x1, y1 = box.y1;
++  const double w[3] = {1.0 / v0->projectedPosition.w, 1.0 / v1->projectedPosition.w,
++                       1.0 / v2->projectedPosition.w};
++  const double z[3] = {v0->texCoords[coord].z, v1->texCoords[coord].z, v2->texCoords[coord].z};
++  const bool proj = !(z[0] == 1.0 && z[1] == 1.0 && z[2] == 1.0);
++  const Slope& qs = proj ? ts[coord][2] : ws;
++  const Slope& ss = ts[coord][0];
++  const Slope& tts = ts[coord][1];
++  double qmin, qmax;
++  box.Range(qs, w[0] * (proj ? z[0] : 1.0), w[1] * (proj ? z[1] : 1.0), w[2] * (proj ? z[2] : 1.0), &qmin, &qmax);
++  if (!(qmax > 0))
++    return;
++  // Mipmap level from texels per pixel
++  const auto unit = bpmem.tex.GetUnit(P.texmap);
++  u32 level = 0;
++  u32 levels = 0;
++  while (levels < 11 && tex->levels[levels].width > 0)
++    ++levels;
++  if (unit.texMode0.mipmap_filter != MipMode::None && levels > 1)
++  {
++    const auto& p0 = v0->screenPosition;
++    const auto& p1 = v1->screenPosition;
++    const auto& p2 = v2->screenPosition;
++    const double pixels = std::abs((p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y));
++    const auto& a = v0->texCoords[coord];
++    const auto& b = v1->texCoords[coord];
++    const auto& cc = v2->texCoords[coord];
++    double texels;
++    if (!proj)
++      texels = (b.x - a.x) * (cc.y - a.y) - (cc.x - a.x) * (b.y - a.y);
++    else
++      texels = (a.x * (b.y * cc.z - cc.y * b.z) - b.x * (a.y * cc.z - cc.y * a.z) +
++                cc.x * (a.y * b.z - b.y * a.z)) /
++               (double(a.z) * b.z * cc.z);
++    texels = std::abs(texels);
++    if (pixels > 0 && texels > pixels)
++    {
++      const double lod = 0.5 * std::log2(texels / pixels) + (unit.texMode0.lod_bias / 32.0);
++      const u32 max_level = std::min<u32>(levels - 1, unit.texMode1.max_lod >> 4);
++      level = std::min<u32>(u32(std::max(0.0, lod + 0.5)), max_level);
++    }
++  }
++  const Texture::Level& l = tex->levels[level];
++  const u32 addr = Upload(tex, level);
++  if (!addr || l.width <= 0 || l.width > 2048 || l.height <= 0 || l.height > 2048)
++    return;
++  // q scaled so its largest value is 2^24; s and t in 1/256 texel of this level.
++  const double k = 16777216.0 / qmax;
++  const double lv = double(1 << level);
++  const double st_scale = k * 256.0 / lv;
++  // Move the texture by whole periods so the numbers stay small. The middle of the corners is inside.
++  const double sw[3] = {w[0], w[1], w[2]};
++  double um = 0, vm = 0, qm = 0;
++  const OutputVertexData* vs[3] = {v0, v1, v2};
++  for (int i = 0; i < 3; ++i)
++  {
++    um += vs[i]->texCoords[coord].x * sw[i];
++    vm += vs[i]->texCoords[coord].y * sw[i];
++    qm += (proj ? z[i] : 1.0) * sw[i];
++  }
++  const double su = std::floor(um / qm / lv / (2.0 * l.width)) * 2.0 * l.width;
++  const double sv = std::floor(vm / qm / lv / (2.0 * l.height)) * 2.0 * l.height;
++  const WrapMode wrs = unit.texMode0.wrap_s, wrt = unit.texMode0.wrap_t;
++  const auto plane = [&](const Slope& p, double off, s64* out) {
++    out[0] = Fix(PlaneAt(p, x0, y0) - off * lv * PlaneAt(qs, x0, y0), st_scale * 65536.0);
++    out[1] = Fix(p.dfdx - off * lv * qs.dfdx, st_scale * 65536.0);
++    out[2] = Fix(p.dfdy - off * lv * qs.dfdy, st_scale * 65536.0);
++  };
++  PlaneFix(qs, x0, y0, k * 65536.0, &R.w[17], &R.w[18], &R.w[19]);
++  // (a clamped texture cannot be moved)
++  plane(ss, wrs == WrapMode::Clamp ? 0.0 : su, &R.w[20]);
++  plane(tts, wrt == WrapMode::Clamp ? 0.0 : sv, &R.w[23]);
++  TexWords(R, addr, l.width, l.height, u32(wrs), u32(wrt));
++}
++
++static void SetFog(Record& R, const Bounds& box, const OutputVertexData* v0, const OutputVertexData* v1,
++                   const OutputVertexData* v2, const Slope& zs)
++{
++  // Fog strength is looked up at ze - C, where ze = A / (B - z): the core's texture divide does it.
++  const FogParams& fog = bpmem.fog;
++  const double c = fog.GetC(), unit = FOG_SIZE * 256.0;
++  double q0, qx = 0, qy = 0, s0, sx = 0, sy = 0;
++  const double z0 = PlaneAt(zs, box.x0, box.y0);
++  if (fog.c_proj_fsel.proj == FogProjection::Perspective)
++  {
++    const double a = double(fog.GetA()) * 16777215.0, sh = 1.0 / double(1u << fog.b_shift);
++    double zmin, zmax;
++    box.Range(zs, v0->screenPosition.z, v1->screenPosition.z, v2->screenPosition.z, &zmin, &zmax);
++    const double b = double(fog.b_magnitude);
++    const double qmax = b - std::max(zmin, 0.0) * sh;
++    if (qmax > 0)
++    {
++      const double k = 16777216.0 / qmax;
++      q0 = (b - z0 * sh) * k;
++      qx = -zs.dfdx * sh * k;
++      qy = -zs.dfdy * sh * k;
++      s0 = (a * k - c * q0) * unit;
++      sx = -c * qx * unit;
++      sy = -c * qy * unit;
++    }
++    else
++    {
++      q0 = 65536.0;
++      s0 = -c * q0 * unit;
++    }
++  }
++  else
++  {
++    const double a = double(fog.GetA()) / 16777215.0;
++    q0 = 65536.0;
++    s0 = (a * z0 - c) * q0 * unit;
++    sx = a * zs.dfdx * q0 * unit;
++    sy = a * zs.dfdy * q0 * unit;
++  }
++  R.w[17] = Fix(q0, 65536.0);
++  R.w[18] = Fix(qx, 65536.0);
++  R.w[19] = Fix(qy, 65536.0);
++  R.w[20] = Fix(s0, 65536.0);
++  R.w[21] = Fix(sx, 65536.0);
++  R.w[22] = Fix(sy, 65536.0);
++  R.w[23] = R.w[24] = R.w[25] = 0;
++  TexWords(R, s_fb_phys + FOG_OFF + u32(fog.c_proj_fsel.fsel.Value()) * FOG_SIZE * 4, FOG_SIZE, 1, 0, 0);
 +}
 +
 +static void Triangle(s32 minx, s32 maxx, s32 miny, s32 maxy, const s32 (&c)[3], const s32 (&dx)[3],
@@ -4453,132 +4749,85 @@ index 0000000..fdd4b50
 +                     const OutputVertexData* v2, const Slope& zs, const Slope& ws,
 +                     const Slope (&cs)[2][4], const Slope (&ts)[8][3])
 +{
-+  const s32 x0 = minx, y0 = miny, x1 = maxx - 1, y1 = maxy - 1;
-+  Record& R = NewRecord(y0, y1);
++  if (!s_now.valid || s_now.number != s_batch)
++    SetupPasses();
++  const Batch& B = s_now;
++  const Bounds box{minx, miny, maxx - 1, maxy - 1};
++  const s32 x0 = box.x0, y0 = box.y0;
 +  s_box += u64(std::max(0, maxx - minx)) * u64(std::max(0, maxy - miny));
 +  s_area += u64(std::abs((v1->screenPosition.x - v0->screenPosition.x) * (v2->screenPosition.y - v0->screenPosition.y) -
 +                         (v2->screenPosition.x - v0->screenPosition.x) * (v1->screenPosition.y - v0->screenPosition.y)) / 2);
++  static Record r[17];
++  // An upload that finds the texture memory full starts it again, which loses this triangle's
++  // earlier textures: do them all once more.
++  for (int attempt = 0; attempt < 2; ++attempt)
++  {
++    const u32 generation = s_tex_generation;
++    for (u32 n = 0; n < B.passes; ++n)
++    {
++      const Pass& P = B.pass[n];
++      if (P.kind == Pass::TEXTURED && P.tex_from >= 0)
++        std::memcpy(&r[n].w[16], &r[P.tex_from].w[16], 10 * sizeof(s64));
++      else if (P.kind == Pass::TEXTURED)
++        SetTexture(r[n], P, box, v0, v1, v2, ws, ts);
++      else if (P.kind == Pass::FOG)
++        SetFog(r[n], box, v0, v1, v2, zs);
++      else if (P.kind == Pass::BLACK)
++      {
++        std::memset(&r[n].w[17], 0, 9 * sizeof(s64));
++        r[n].w[17] = 1ll << 32;
++        TexWords(r[n], s_fb_phys + BLACK_OFF, 1, 1, 0, 0);
++      }
++      else
++        r[n].w[16] = 0;
++    }
++    if (generation == s_tex_generation)
++      break;
++  }
++
 +  for (int e = 0; e < 3; ++e)
 +  {
 +    // Dolphin draws a pixel when c + dx * 16y - dy * 16x > 0.
-+    R.w[2 * e] = s64(Pack(-16 * s64(dy[e]), 16 * s64(dx[e])));
-+    R.w[2 * e + 1] = s64(c[e]) - 1;
++    r[0].w[2 * e] = s64(Pack(-16 * s64(dy[e]), 16 * s64(dx[e])));
++    r[0].w[2 * e + 1] = s64(c[e]) - 1;
 +  }
-+  const bool zen = bpmem.zmode.test_enable;
-+  R.w[6] = s64(BoxWord(x0, y0, x1, y1, zen, u32(CompareMode(bpmem.zmode.func)), bpmem.zmode.update_enable,
-+                       bpmem.blendmode.color_update));
-+  PlaneFix(zs, x0, y0, 16777216.0, &R.w[7], &R.w[8], &R.w[9]);
-+  // Colour channel 0 (Dolphin keeps A, B, G, R)
-+  s64 cb[4], cdx[4], cdy[4];
-+  for (int k = 0; k < 4; ++k)
++  r[0].w[6] = s64(BoxWord(x0, y0, box.x1, box.y1, B.zen, B.zfunc, B.zwrite, B.cwrite));
++  PlaneFix(zs, x0, y0, 16777216.0, &r[0].w[7], &r[0].w[8], &r[0].w[9]);
++  s64 color[3][6];
++  bool have[3] = {};
++  for (u32 n = 0; n < B.passes; ++n)
 +  {
-+    if (bpmem.genMode.numcolchans > 0)
-+      PlaneFix(cs[0][3 - k], x0, y0, 65536.0, &cb[k], &cdx[k], &cdy[k]);
-+    else
-+      cb[k] = 255 << 16, cdx[k] = cdy[k] = 0;
-+  }
-+  for (int k = 0; k < 4; ++k)
-+    R.w[10 + k] = s64(Pack(cb[k], cdx[k]));
-+  R.w[14] = s64(Pack(cdy[0], cdy[1]));
-+  R.w[15] = s64(Pack(cdy[2], cdy[3]));
-+
-+  // Texture of the first stage
-+  u32 mode = 0;
-+  const auto& order = bpmem.tevorders[0];
-+  const Texture* tex = nullptr;
-+  if (order.getEnable(0))
-+    tex = GetTexture(order.getTexMap(0));
-+  if (tex)
-+  {
-+    const u32 texmap = order.getTexMap(0);
-+    const u32 coord = std::min<u32>(order.getTexCoord(0), 7);
-+    const bool proj = !(v0->texCoords[coord].z == 1.0f && v1->texCoords[coord].z == 1.0f &&
-+                        v2->texCoords[coord].z == 1.0f);
-+    const Slope& qs = proj ? ts[coord][2] : ws;
-+    const Slope& ss = ts[coord][0];
-+    const Slope& tts = ts[coord][1];
-+    double qmax = 0, qmin = 1e30;
-+    for (const s32 x : {x0, x1})
-+      for (const s32 y : {y0, y1})
-+      {
-+        const double q = PlaneAt(qs, x, y);
-+        qmax = std::max(qmax, std::abs(q));
-+        qmin = std::min(qmin, q);
-+      }
-+    if (qmin > 0 && qmax > 0)
++    Record& R = r[n];
++    const Pass& P = B.pass[n];
++    if (n != 0)
++      std::memcpy(&R.w[0], &r[0].w[0], 10 * sizeof(s64));
++    const int slot = P.channel + 1;
++    if (!have[slot])
 +    {
-+      // Mipmap level from texels per pixel
-+      const auto unit = bpmem.tex.GetUnit(texmap);
-+      u32 level = 0;
-+      u32 levels = 0;
-+      while (levels < 11 && tex->levels[levels].width > 0)
-+        ++levels;
-+      if (unit.texMode0.mipmap_filter != MipMode::None && levels > 1)
++      have[slot] = true;
++      s64 cb[4], cdx[4], cdy[4];
++      for (int k = 0; k < 4; ++k)
 +      {
-+        const auto& p0 = v0->screenPosition;
-+        const auto& p1 = v1->screenPosition;
-+        const auto& p2 = v2->screenPosition;
-+        const double pixels =
-+            std::abs((p1.x - p0.x) * (p2.y - p0.y) - (p2.x - p0.x) * (p1.y - p0.y));
-+        const auto& a = v0->texCoords[coord];
-+        const auto& b = v1->texCoords[coord];
-+        const auto& cc = v2->texCoords[coord];
-+        double texels;
-+        if (!proj)
-+          texels = (b.x - a.x) * (cc.y - a.y) - (cc.x - a.x) * (b.y - a.y);
++        // TransformUnit has already put them in the order R, G, B, A
++        if (P.channel >= 0 && u32(P.channel) < bpmem.genMode.numcolchans)
++          PlaneFix(cs[P.channel][k], x0, y0, 65536.0, &cb[k], &cdx[k], &cdy[k]);
 +        else
-+          texels = (a.x * (b.y * cc.z - cc.y * b.z) - b.x * (a.y * cc.z - cc.y * a.z) +
-+                    cc.x * (a.y * b.z - b.y * a.z)) /
-+                   (double(a.z) * b.z * cc.z);
-+        texels = std::abs(texels);
-+        if (pixels > 0 && texels > pixels)
-+        {
-+          const double lod = 0.5 * std::log2(texels / pixels) + (unit.texMode0.lod_bias / 32.0);
-+          const u32 max_level = std::min<u32>(levels - 1, unit.texMode1.max_lod >> 4);
-+          level = std::min<u32>(u32(std::max(0.0, lod + 0.5)), max_level);
-+        }
++          cb[k] = P.channel >= 0 ? 255 << 16 : 0, cdx[k] = cdy[k] = 0;
++        color[slot][k] = s64(Pack(cb[k], cdx[k]));
 +      }
-+      const Texture::Level& l = tex->levels[level];
-+      const u32 addr = Upload(tex, level);
-+      if (addr && l.width > 0 && l.width <= 2048 && l.height > 0 && l.height <= 2048)
-+      {
-+        // q scaled so its largest value is 2^24; s and t in 1/256 texel of this level.
-+        const double k = 16777216.0 / qmax;
-+        const double st_scale = k * 256.0 / double(1 << level);
-+        // Move the texture by whole periods so the numbers stay small.
-+        const double cx = (x0 + x1) * 0.5, cy = (y0 + y1) * 0.5;
-+        const double qc = PlaneAt(qs, s32(cx), s32(cy));
-+        auto shift = [&](const Slope& p, double size) {
-+          const double u = PlaneAt(p, s32(cx), s32(cy)) / qc / double(1 << level);
-+          return std::floor(u / (2 * size)) * 2 * size;
-+        };
-+        const double su = shift(ss, l.width), sv = shift(tts, l.height);
-+        auto plane = [&](const Slope& p, double off, s64* out) {
-+          // (p - off * q * 2^level) scaled
-+          const double lv = double(1 << level);
-+          out[0] = Fix(PlaneAt(p, x0, y0) - off * lv * PlaneAt(qs, x0, y0), st_scale * 65536.0);
-+          out[1] = Fix(p.dfdx - off * lv * qs.dfdx, st_scale * 65536.0);
-+          out[2] = Fix(p.dfdy - off * lv * qs.dfdy, st_scale * 65536.0);
-+        };
-+        R.w[17] = Fix(PlaneAt(qs, x0, y0), k * 65536.0);
-+        R.w[18] = Fix(qs.dfdx, k * 65536.0);
-+        R.w[19] = Fix(qs.dfdy, k * 65536.0);
-+        plane(ss, su, &R.w[20]);
-+        plane(tts, sv, &R.w[23]);
-+        mode = UsesRas(bpmem.combiners[0].colorC) ? 1 : 2;
-+        R.w[16] = s64(u64(addr) | u64(l.width - 1) << 32 | u64(l.height - 1) << 43 |
-+                      u64(u32(WrapMode(unit.texMode0.wrap_s)) & 3) << 54 |
-+                      u64(u32(WrapMode(unit.texMode0.wrap_t)) & 3) << 56 | u64(mode) << 58);
-+      }
++      color[slot][4] = s64(Pack(cdy[0], cdy[1]));
++      color[slot][5] = s64(Pack(cdy[2], cdy[3]));
 +    }
++    std::memcpy(&R.w[10], color[slot], sizeof color[slot]);
++    R.w[26] = B.w26;
++    R.w[27] = P.w27;
++    R.w[28] = P.w28;
++    R.w[29] = B.regs[0];
++    R.w[30] = B.regs[1];
++    R.w[31] = B.regs[2];
 +  }
-+  if (mode == 0)
-+    R.w[16] = 0;
-+  // Alpha test and blending
-+  const u64 at = bpmem.alpha_test.hex, bm = bpmem.blendmode.hex;
-+  R.w[26] = s64((at >> 16 & 7) | (at & 255) << 3 | (at >> 19 & 7) << 11 | (at >> 8 & 255) << 14 |
-+                (at >> 22 & 3) << 22 | 1ull << 24 | (bm >> 8 & 7) << 25 | (bm >> 5 & 7) << 28 |
-+                (bm & 1) << 31 | (bm >> 11 & 1) << 32);
++  for (u32 n = 0; n < B.passes; ++n)
++    std::memcpy(static_cast<void*>(&NewRecord(y0, box.y1, B.passes - n)), &r[n], sizeof(Record));
 +}
 +
 +static void Clear(s32 left, s32 right, s32 top, s32 bottom, u32 color, u32 depth, bool color_on,
@@ -4605,6 +4854,11 @@ index 0000000..fdd4b50
 +  const u32 rgba[4] = {color & 0xff, color >> 16 & 0xff, color >> 8 & 0xff, color >> 24};
 +  for (int k = 0; k < 4; ++k)
 +    R.w[10 + k] = s64(rgba[k]) << 16;
++  // one stage that passes the vertex colour on
++  const u32 cc = 10 | 15 << 4 | 15 << 8 | 15 << 12 | 1 << 19;
++  const u32 ac = 5 << 4 | 7 << 7 | 7 << 10 | 7 << 13 | 1 << 19;
++  R.w[27] = s64(u64(cc) | u64(ac) << 24 | 0xe4e4ull << 48);
++  R.w[28] = s64(3ull << 32);
 +}
 +
 +// Copy the EFB rectangle into the picture at the start of the framebuffer memory, on the FPGA.
@@ -4623,7 +4877,7 @@ index 0000000..fdd4b50
 +  s_ctrl[10] = (words * 2) | u64(rows) << 16 | u64(2560) << 32;
 +  s_ctrl[1] = s_fb_phys | 1ull << 32 | 1ull << 35;
 +  __sync_synchronize();
-+  s_ctrl[0] = ++s_seq;
++  s_ctrl[0] = ++s_seq | SIGNATURE;
 +  s_busy = true;
 +  ++s_pics;
 +  Stats();
@@ -4671,10 +4925,10 @@ index 0000000..fdd4b50
 +}  // namespace Fpga
 diff --git a/Source/Core/VideoBackends/Software/FastRaster.inl b/Source/Core/VideoBackends/Software/FastRaster.inl
 new file mode 100644
-index 0000000..eef0292
+index 0000000..7f9cac0
 --- /dev/null
 +++ b/Source/Core/VideoBackends/Software/FastRaster.inl
-@@ -0,0 +1,1968 @@
+@@ -0,0 +1,1974 @@
 +// MiSTer port: fast path for the software renderer. Included by Rasterizer.cpp.
 +//
 +// The reference path looks everything up again for every pixel. This one resolves the state once
@@ -4711,6 +4965,10 @@ index 0000000..eef0292
 +};
 +static std::array<PendingMemory, 8> s_pending_memory{};
 +static void WaitForMemory(u32 begin, u32 end);
++namespace Fpga
++{
++static bool On();
++}
 +
 +constexpr size_t MAX_TEXTURE_BYTES = 24 * 1024 * 1024;
 +
@@ -4780,7 +5038,7 @@ index 0000000..eef0292
 +  if (!tex.pixels.empty() && tex.hash == hash)
 +    return &tex;
 +  tex.hash = hash;
-+  if (!tex.pixels.empty())
++  if (!tex.pixels.empty() && !Fpga::On())
 +    Sync();  // triangles still waiting to be drawn may use the old picture
 +
 +  s_texture_bytes -= tex.pixels.size() * 4;
@@ -5327,6 +5585,8 @@ index 0000000..eef0292
 +  }
 +
 +  TrimTextures();
++  if (Fpga::On())
++    return;  // the core draws, from its own set-up (FastFpga.inl)
 +  S.num_coords = bpmem.genMode.numtexgens;
 +  S.num_channels = bpmem.genMode.numcolchans;
 +  S.num_stages = bpmem.genMode.numtevstages + 1;
