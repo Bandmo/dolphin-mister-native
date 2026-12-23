@@ -52,13 +52,15 @@ simulator, where it took 219 ms.
 - Tiles load only the rows and the parts (colour, depth) that are needed, and store only the rows that changed.
 - The texture cache has 4096 lines (128 KB).
 - The core turns its depth picture into a texture itself (bit 36 of command word 1). Dolphin uses that with `DOLPHIN_FPGA_COPY=1`.
+- It does the same with the picture (bit 37): RGB565 or RGBA8, full or half size, any box that starts at an even column and has an even
+  width. `DOLPHIN_FPGA_COPY=2` turns both on. This core uses 15,562 ALMs (37%), 391 memory blocks and 98 DSPs, 0.298 ns to spare.
 
 `fpga/sim/fast` has a faster simulator (Verilator) that replays recorded scenes and compares the result with an earlier core's.
 
 ## Not done
 
-Bilinear filtering, indirect and depth textures, logic operations, fog range adjustment, EFB colour copies into textures done on the FPGA (they come back to
-the ARM today), and 2 pixels a clock. None of these would lift the ceiling: the ARM translating the
+Bilinear filtering, indirect and depth textures, logic operations, fog range adjustment, EFB colour copies in other formats than RGB565 and RGBA8 (they
+come back to the ARM), and 2 pixels a clock. None of these would lift the ceiling: the ARM translating the
 PowerPC code is the limit on this board.
 
 ## Checking

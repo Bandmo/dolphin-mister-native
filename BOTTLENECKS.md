@@ -123,3 +123,19 @@ After it: self-test 60,000 programs, 0 differ; Animal Crossing 43 pictures, 0 di
 pictures, 7 differ, because the shadows are there now. Four pictures were also drawn by Dolphin's software renderer (low resolution mode); three
 were looked at side by side. The crows and the shadow on the glove are the same there. The two are not equal pixel for pixel: they scale
 and smooth textures in different ways. The 7 old reference pictures are therefore wrong and must not be used again.
+
+## Picture copies made by the FPGA
+
+In the foyer of Luigi's Mansion the ARM spent a third of its graphics thread on copying the picture back and turning it into textures.
+The core does that now, and Dolphin no longer loads textures for its texture cache, which this renderer never reads.
+
+| Foyer, average speed, one run each | |
+|---|---|
+| before | 11.2% |
+| copies by the core | 15.5% |
+| and without the unused texture loading | 16.1% (too close to call) |
+
+Checked: 41 copies of all kinds in the simulator against C code, with 3 memory timings; on the MiSTer 690 copies made by both the core and the
+ARM. All 545 colour copies were equal. One of 145 depth copies was not, at a change of scene; the likely reason is that the game had used
+that memory again before the comparison, but that was not proven. Luigi's Mansion 162 pictures, Animal Crossing 43 pictures and 396 copies
+against the references: 0 differ.

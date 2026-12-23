@@ -4688,10 +4688,10 @@ index a4e9d43..acb0add 100644
  }
 diff --git a/Source/Core/VideoBackends/Software/FastFpga.inl b/Source/Core/VideoBackends/Software/FastFpga.inl
 new file mode 100644
-index 0000000..c6ff9ce
+index 0000000..ca65b7f
 --- /dev/null
 +++ b/Source/Core/VideoBackends/Software/FastFpga.inl
-@@ -0,0 +1,1464 @@
+@@ -0,0 +1,1593 @@
 +// Drawing on the MiSTer's FPGA (the GCDraw core). Set DOLPHIN_FPGA=1 with the core loaded.
 +// Every triangle and EFB clear goes to the FPGA as a record in a draw list; the EFB lives in
 +// shared memory and comes back to the ARM only when Dolphin needs to read it.
@@ -4713,11 +4713,12 @@ index 0000000..c6ff9ce
 +// A big store for textures that stay the same. The ARM writes it slowly, so textures that change (pictures the game
 +// takes of the screen, mostly) go after the lists in the framebuffer area instead.
 +constexpr u32 STORE_PHYS = 0x31000000;
-+constexpr u32 STORE_SIZE = 0x03c00000;
-+// After it: copies of the depth buffer that the core makes itself, as textures
-+constexpr u32 NUM_COPIES = 3;
++constexpr u32 STORE_SIZE = 0x03500000;
++// After it: copies of the depth buffer and the picture that the core makes itself, as textures
++constexpr u32 NUM_COPIES = 8;
 +constexpr u32 COPY_SIZE = EFB_WIDTH * EFB_HEIGHT * 4;
-+constexpr u32 COPY_MAP_SIZE = 0x00400000;
++constexpr u32 COPY_MAP_SIZE = 0x00b00000;
++static_assert(NUM_COPIES * COPY_SIZE + 512 <= COPY_MAP_SIZE);
 +constexpr u32 LIST_OFF = 0x140000;   // in the framebuffer area: picture 0..0x12c000 first
 +constexpr u32 LIST_TRIS = 512;
 +constexpr u32 NUM_LISTS = 4;
@@ -4879,6 +4880,8 @@ index 0000000..c6ff9ce
 +{
 +  u32 address = 0, size = 0;  // in the game's memory; no copy if the size is 0
 +  s32 width = 0, height = 0;
++  u32 what = 0;
++  TextureFormat format = TextureFormat::IA8;
 +  u32 number = 0;
 +  bool pending = false;  // not in the game's memory yet
 +  u64 hash = 0;          // of the game's memory once it is there
@@ -5098,7 +5101,7 @@ index 0000000..c6ff9ce
 +                 (unsigned long long)(s_tex_us / 1000), (unsigned long long)s_tex_full, (unsigned long long)s_empties,
 +                 (unsigned long long)(s_empty_us / 1000),
 +                 (unsigned long long)std::chrono::duration_cast<std::chrono::milliseconds>(now - last).count());
-+    std::fprintf(stderr, "FPGA: %llu depth copies made by the core; waited %llu ms for them, %llu ms to put them into memory\n",
++    std::fprintf(stderr, "FPGA: %llu copies made by the core; waited %llu ms for them, %llu ms to put them into memory\n",
 +                 (unsigned long long)s_copies_made, (unsigned long long)(s_copy_wait_us / 1000),
 +                 (unsigned long long)(s_copy_out_us / 1000));
 +    s_copies_made = s_copy_wait_us = s_copy_out_us = 0;
@@ -5947,17 +5950,46 @@ index 0000000..c6ff9ce
 +
 +// Queue the copy of the depth buffer's upper part into one of the copy buffers, as a texture. The core does everything in
 +// order, so triangles from before still see the old contents and those after it the new.
-+static void CopyDepth(u32 slot, u32 number, s32 width, s32 height)
++// (the bits of "what")
++enum : u32
++{
++  COPY_DEPTH_BUFFER = 1,
++  COPY_HALF = 2,
++  COPY_565 = 4,
++  COPY_8BIT = 8,    // the picture has 8 bits a channel, not 6
++  COPY_PADDED = 16  // once more with whole tiles, for the game's memory
++};
++constexpr u32 PADDED_OFF = COPY_SIZE / 2;
++
++static void Copy(u32 slot, u32 what, u32 number, s32 left, s32 top, s32 width, s32 height)
 +{
 +  Submit();
-+  Command c{};
-+  c.copy = number;
-+  c.w[2] = CTRL_PHYS + DEPTH_OFF;
-+  c.w[3] = STORE_PHYS + STORE_SIZE + slot * COPY_SIZE;
-+  c.w[5] = u64(width / 2) | u64(height) << 16;
-+  c.w[6] = u64(STRIDE) << 32 | u64(width * 4) << 48;
-+  c.w[1] = s_fb_phys | 1ull << 32 | 1ull << 35 | 1ull << 36;
-+  Push(c);
++  const auto one = [&](u32 to, s32 w, s32 h, bool last) {
++    const u32 half = (what & COPY_HALF) != 0, start = u32(top) * STRIDE + u32(left) * 4;
++    Command c{};
++    c.copy = last ? number : 0;
++    c.w[3] = STORE_PHYS + STORE_SIZE + slot * COPY_SIZE + to;
++    c.w[6] = u64(STRIDE) << 32 | u64(w * 4) << 48;
++    c.w[1] = s_fb_phys | 1ull << 32 | 1ull << 35;
++    if (what & COPY_DEPTH_BUFFER)
++    {
++      c.w[2] = CTRL_PHYS + DEPTH_OFF + start;
++      c.w[5] = u64(w / 2) | u64(h) << 16;
++      c.w[1] |= 1ull << 36;
++    }
++    else
++    {
++      // Both are whole bursts. What is too much at the end of a row is written over by the next one.
++      const u32 in = ((u32(w) << half) / 2 + 63) & ~63u, out = (u32(w) / 2 + 63) & ~63u;
++      c.w[2] = s_fb_phys + EFB_OFF + start;
++      c.w[5] = u64(in) | u64(h) << 16 | u64(out) << 32;
++      c.w[1] |= 1ull << 37 | u64(half) << 38 | u64((what & COPY_565) != 0) << 39 | u64((what & COPY_8BIT) != 0) << 40;
++    }
++    Push(c);
++  };
++  if (what & COPY_PADDED)
++    one(PADDED_OFF, (width + 3) & ~3, (height + 3) & ~3, false);
++  one(0, width, height, true);
 +  s_tex_same = false;
 +}
 +
@@ -5988,25 +6020,50 @@ index 0000000..c6ff9ce
 +  u8* const to = Core::System::GetInstance().GetMemory().GetPointerForRange(copy.address, copy.size);
 +  if (to)
 +  {
-+    const u8* const from = s_store + STORE_SIZE + size_t(&copy - s_copies) * COPY_SIZE;
++    const u8* const from =
++        s_store + STORE_SIZE + size_t(&copy - s_copies) * COPY_SIZE + (copy.what & COPY_PADDED ? PADDED_OFF : 0);
++    const s32 width = (copy.width + 3) & ~3;
 +    alignas(64) static u32 rows[4 * EFB_WIDTH];
 +    u8* out = to;
 +    for (s32 y = 0; y < copy.height; y += 4)
 +    {
-+      CopyToStore(reinterpret_cast<u8*>(rows), from + size_t(y) * copy.width * 4, u32(copy.width) * 16);
-+      for (s32 x = 0; x < copy.width; x += 4)
++      CopyToStore(reinterpret_cast<u8*>(rows), from + size_t(y) * width * 4, u32(width) * 16);
++      for (s32 x = 0; x < width; x += 4)
 +      {
++        if (copy.format == TextureFormat::RGBA8)
++        {
++          // alpha and red of the 16 pixels, then green and blue
++          for (s32 i = 0; i < 4; ++i, out += 8)
++          {
++            const uint32x4_t v = vld1q_u32(&rows[i * width + x]);
++            vst1_u16(reinterpret_cast<u16*>(out), vmovn_u32(vsliq_n_u32(vshrq_n_u32(v, 24), v, 8)));
++            vst1_u16(reinterpret_cast<u16*>(out + 32), vmovn_u32(vshrq_n_u32(v, 8)));
++          }
++          out += 32;
++          continue;
++        }
 +        for (s32 i = 0; i < 4; ++i, out += 8)
 +        {
-+          const uint32x4_t v = vld1q_u32(&rows[i * copy.width + x]);
-+          vst1_u16(reinterpret_cast<u16*>(out), vmovn_u32(vsliq_n_u32(vshrq_n_u32(v, 24), v, 8)));
++          const uint32x4_t v = vld1q_u32(&rows[i * width + x]);
++          if (copy.format == TextureFormat::RGB565)
++          {
++            // the top bits of red (0-7), green (8-15) and blue (16-23), high byte first
++            uint16x4_t t = vmovn_u32(vshrq_n_u32(v, 19));
++            t = vand_u16(t, vdup_n_u16(0x1f));
++            t = vorr_u16(t, vand_u16(vmovn_u32(vshrq_n_u32(v, 5)), vdup_n_u16(0x7e0)));
++            t = vorr_u16(t, vand_u16(vshl_n_u16(vmovn_u32(v), 8), vdup_n_u16(0xf800)));
++            vst1_u8(out, vrev16_u8(vreinterpret_u8_u16(t)));
++          }
++          else
++            vst1_u16(reinterpret_cast<u16*>(out), vmovn_u32(vsliq_n_u32(vshrq_n_u32(v, 24), v, 8)));
 +        }
 +      }
 +    }
 +    copy.hash = Common::GetHash64(to, copy.size, 0);
 +    static const bool print = std::getenv("DOLPHIN_COPY_HASH") != nullptr;
 +    if (print)
-+      std::fprintf(stderr, "COPYHASH f%u %016llx depth 1 format 11 by the core\n", copy.number, (unsigned long long)copy.hash);
++      std::fprintf(stderr, "COPYHASH f%u %016llx depth %d format %u by the core\n", copy.number, (unsigned long long)copy.hash,
++                   int(copy.what & COPY_DEPTH_BUFFER), u32(copy.format));
 +  }
 +  s_copy_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(ready - start).count();
 +  s_copy_out_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - ready).count();
@@ -6021,17 +6078,76 @@ index 0000000..c6ff9ce
 +  }
 +}
 +
++static struct
++{
++  u32 address, size, what;
++  s32 width, height;
++  std::vector<u8> data;
++} s_check;
++
++static void CheckCopy()
++{
++  const u8* const real = Core::System::GetInstance().GetMemory().GetPointerForRange(s_check.address, s_check.size);
++  u32 bad = 0, first = 0;
++  for (u32 i = 0; i < s_check.size; ++i)
++  {
++    if (real[i] != s_check.data[i] && bad++ == 0)
++      first = i;
++  }
++  std::fprintf(stderr, "COPYCHECK what %u %dx%d to %08x: %u of %u bytes differ, first at %u\n", s_check.what, s_check.width,
++               s_check.height, s_check.address, bad, s_check.size, first);
++  s_check.size = 0;
++}
++
 +// Returns whether the core makes this copy.
 +static bool StartCopy(u32 address, u32 stride, const MathUtil::Rectangle<int>& rect, u32 copy_format, u32 pixel_format,
 +                      bool half)
 +{
 +  // (the core has to know this command: DOLPHIN_FPGA_COPY=1 says so)
 +  static const bool able = std::getenv("DOLPHIN_FPGA_COPY") != nullptr;
-+  const s32 width = rect.GetWidth(), height = rect.GetHeight();
-+  const u32 size = u32(width * height) * 2;
-+  if (!able || !On() || !s_store || PixelFormat(pixel_format) != PixelFormat::Z24 ||
-+      EFBCopyFormat(copy_format) != EFBCopyFormat::RG8 || half || rect.left != 0 || rect.top != 0 || width != EFB_WIDTH ||
-+      height < 4 || (height & 3) || stride != u32(width) * 8)
++  // DOLPHIN_FPGA_COPY=2: the core knows colour copies too
++  static const bool colour = able && std::atoi(std::getenv("DOLPHIN_FPGA_COPY")) >= 2;
++  const PixelFormat from = PixelFormat(pixel_format);
++  const EFBCopyFormat format = EFBCopyFormat(copy_format);
++  const s32 width = rect.GetWidth() >> half, height = rect.GetHeight() >> half;
++  const u32 tiles = u32((width + 3) >> 2) * u32((height + 3) >> 2);
++  u32 what = 0, tile_bytes = 32;
++  TextureFormat texture_format = TextureFormat::IA8;
++  bool take = able && On() && s_store && width >= 4 && height >= 4 && !(width & 1) && rect.left >= 0 && rect.top >= 0 &&
++              rect.right <= s32(EFB_WIDTH) && rect.bottom <= s32(EFB_HEIGHT);
++  if (from == PixelFormat::Z24)
++  {
++    take = take && format == EFBCopyFormat::RG8 && !half && rect.left == 0 && rect.top == 0 && width == EFB_WIDTH &&
++           !(height & 3);
++    what = COPY_DEPTH_BUFFER;
++  }
++  else
++  {
++    take = take && colour && (from == PixelFormat::RGBA6_Z24 || from == PixelFormat::RGB8_Z24) && !(rect.left & 1) &&
++           (format == EFBCopyFormat::RGB565 || format == EFBCopyFormat::RGBA8);
++    what = (half ? COPY_HALF : 0) | (from == PixelFormat::RGB8_Z24 ? COPY_8BIT : 0);
++    if (format == EFBCopyFormat::RGB565)
++    {
++      what |= COPY_565;
++      texture_format = TextureFormat::RGB565;
++    }
++    else
++    {
++      texture_format = TextureFormat::RGBA8;
++      tile_bytes = 64;
++    }
++    if ((width | height) & 3)
++    {
++      // Both have to fit into one place, with what the last row writes too much.
++      what |= COPY_PADDED;
++      take = take && tiles * 64 + 512 <= PADDED_OFF;
++    }
++  }
++  const u32 size = tiles * tile_bytes;
++  take = take && stride == u32((width + 3) >> 2) * tile_bytes;
++  if (s_check.size)
++    CheckCopy();
++  if (!take)
 +  {
 +    FinishCopies(0, ~0u);
 +    return false;
@@ -6066,6 +6182,8 @@ index 0000000..c6ff9ce
 +  slot->size = size;
 +  slot->width = width;
 +  slot->height = height;
++  slot->what = what;
++  slot->format = texture_format;
 +  slot->number = ++s_copy_number;
 +  slot->pending = true;
 +  slot->texture = std::make_shared<Texture>();
@@ -6073,10 +6191,21 @@ index 0000000..c6ff9ce
 +    level = {0, u32(width), u32(height), width, height};
 +  slot->texture->fixed_addr = STORE_PHYS + STORE_SIZE + index * COPY_SIZE;
 +  if (RenderThread::Active())
-+    RenderThread::CopyDepth(index, slot->number, width, height);
++    RenderThread::Copy(index, what, slot->number, rect.left, rect.top, width, height);
 +  else
-+    CopyDepth(index, slot->number, width, height);
++    Copy(index, what, slot->number, rect.left, rect.top, width, height);
 +  ++s_copies_made;
++  static const bool check = std::getenv("DOLPHIN_COPY_CHECK") != nullptr;
++  if (check)
++  {
++    // Test only: keep what the core made, let the ARM make the copy as well, and compare the two at the next copy.
++    FinishCopy(*slot);
++    const u8* const made = Core::System::GetInstance().GetMemory().GetPointerForRange(address, size);
++    s_check.data.assign(made, made + size);
++    s_check.address = address, s_check.size = size, s_check.what = what, s_check.width = width, s_check.height = height;
++    slot->size = 0;
++    return false;
++  }
 +  return true;
 +}
 +
@@ -6085,7 +6214,7 @@ index 0000000..c6ff9ce
 +{
 +  for (DepthCopy& copy : s_copies)
 +  {
-+    if (copy.size == 0 || copy.address != address || format != TextureFormat::IA8 || copy.width != width ||
++    if (copy.size == 0 || copy.address != address || format != copy.format || copy.width != width ||
 +        copy.height != height || levels != 1)
 +    {
 +      continue;
@@ -8930,7 +9059,7 @@ index 0000000..7d42cf4
 +  ctx.drawn += vget_lane_u32(vpadd_u32(drawn, drawn), 0);
 +}
 diff --git a/Source/Core/VideoBackends/Software/Rasterizer.cpp b/Source/Core/VideoBackends/Software/Rasterizer.cpp
-index 2839e05..fe1b840 100644
+index 2839e05..a422869 100644
 --- a/Source/Core/VideoBackends/Software/Rasterizer.cpp
 +++ b/Source/Core/VideoBackends/Software/Rasterizer.cpp
 @@ -3,23 +3,64 @@
@@ -9354,9 +9483,9 @@ index 2839e05..fe1b840 100644
 +  Fast::Fpga::Clear(left, right, top, bottom, color, depth, color_on, depth_on);
 +}
 +
-+void DoCopyDepth(u32 slot, u32 number, s32 width, s32 height)
++void DoCopy(u32 slot, u32 what, u32 number, s32 left, s32 top, s32 width, s32 height)
 +{
-+  Fast::Fpga::CopyDepth(slot, number, width, height);
++  Fast::Fpga::Copy(slot, what, number, left, top, width, height);
 +}
 +
 +void UseFpgaCopies()
@@ -9610,7 +9739,7 @@ index 2839e05..fe1b840 100644
  }
  }  // namespace Rasterizer
 diff --git a/Source/Core/VideoBackends/Software/Rasterizer.h b/Source/Core/VideoBackends/Software/Rasterizer.h
-index d9cd4a6..f4b3f5e 100644
+index d9cd4a6..6340666 100644
 --- a/Source/Core/VideoBackends/Software/Rasterizer.h
 +++ b/Source/Core/VideoBackends/Software/Rasterizer.h
 @@ -3,14 +3,52 @@
@@ -9693,7 +9822,7 @@ index d9cd4a6..f4b3f5e 100644
 +bool PumpFpga();           // true: call again soon
 +void DoClear(s32 left, s32 right, s32 top, s32 bottom, u32 color, u32 depth, bool color_on, bool depth_on);
 +void DoPicture(s32 left, s32 top, s32 right, s32 bottom);
-+void DoCopyDepth(u32 slot, u32 number, s32 width, s32 height);
++void DoCopy(u32 slot, u32 what, u32 number, s32 left, s32 top, s32 width, s32 height);
 +void UseFpgaCopies();
 +
  struct RasterBlockPixel
@@ -9710,7 +9839,7 @@ index d9cd4a6..f4b3f5e 100644
 +bool Active();
 +void Clear(s32 left, s32 right, s32 top, s32 bottom, u32 color, u32 depth, bool color_on, bool depth_on);
 +void Picture(s32 left, s32 top, s32 right, s32 bottom);
-+void CopyDepth(u32 slot, u32 number, s32 width, s32 height);
++void Copy(u32 slot, u32 what, u32 number, s32 left, s32 top, s32 width, s32 height);
 +void HelpOrYield();
 +void Choose();
 +void Drain();  // everything handed over is drawn, and the FPGA's lists belong to the caller until the next hand-over
@@ -10856,7 +10985,7 @@ index 89f5fa1..c5384c7 100644
              u32 layer) override;
  
 diff --git a/Source/Core/VideoBackends/Software/SWVertexLoader.cpp b/Source/Core/VideoBackends/Software/SWVertexLoader.cpp
-index 8759de5..c70493b 100644
+index 8759de5..93bbd51 100644
 --- a/Source/Core/VideoBackends/Software/SWVertexLoader.cpp
 +++ b/Source/Core/VideoBackends/Software/SWVertexLoader.cpp
 @@ -3,19 +3,33 @@
@@ -10932,7 +11061,7 @@ index 8759de5..c70493b 100644
    INCSTAT(g_stats.this_frame.num_drawn_objects);
  }
  
-@@ -243,3 +274,663 @@ void SWVertexLoader::ParseVertex(const PortableVertexDeclaration& vdec, int inde
+@@ -243,3 +274,664 @@ void SWVertexLoader::ParseVertex(const PortableVertexDeclaration& vdec, int inde
  
    ReadVertexAttribute<u8>(&m_vertex.posMtx, src, vdec.posmtx, 0, 1, false);
  }
@@ -11281,7 +11410,7 @@ index 8759de5..c70493b 100644
 +    DRAW,
 +    CLEAR,
 +    PICTURE,
-+    COPY_DEPTH
++    COPY
 +  } kind;
 +  PortableVertexDeclaration vdec;
 +  InputVertexData defaults;
@@ -11325,8 +11454,9 @@ index 8759de5..c70493b 100644
 +  case Job::PICTURE:
 +    Rasterizer::DoPicture(job.box[0], job.box[1], job.box[2], job.box[3]);
 +    break;
-+  case Job::COPY_DEPTH:
-+    Rasterizer::DoCopyDepth(job.color, job.depth, job.box[0], job.box[1]);
++  case Job::COPY:
++    Rasterizer::DoCopy(job.color & 0xff, job.color >> 8, job.depth, job.box[0] & 0xffff, job.box[0] >> 16, job.box[1],
++                       job.box[2]);
 +    break;
 +  }
 +}
@@ -11502,13 +11632,13 @@ index 8759de5..c70493b 100644
 +  Help();
 +}
 +
-+void CopyDepth(u32 slot, u32 number, s32 width, s32 height)
++void Copy(u32 slot, u32 what, u32 number, s32 left, s32 top, s32 width, s32 height)
 +{
 +  Job& job = NextJob();
-+  job.kind = Job::COPY_DEPTH;
-+  job.color = slot;
++  job.kind = Job::COPY;
++  job.color = slot | what << 8;
 +  job.depth = number;
-+  job.box[0] = width, job.box[1] = height;
++  job.box[0] = left | top << 16, job.box[1] = width, job.box[2] = height;
 +  Push();
 +}
 +
@@ -11611,7 +11741,7 @@ index 604e18d..2ad99eb 100644
    SetupUnit m_setup_unit;
  };
 diff --git a/Source/Core/VideoBackends/Software/SWmain.cpp b/Source/Core/VideoBackends/Software/SWmain.cpp
-index 66c96f5..4534186 100644
+index 66c96f5..3014b89 100644
 --- a/Source/Core/VideoBackends/Software/SWmain.cpp
 +++ b/Source/Core/VideoBackends/Software/SWmain.cpp
 @@ -3,6 +3,9 @@
@@ -11730,22 +11860,24 @@ index 66c96f5..4534186 100644
  bool VideoSoftware::Initialize(const WindowSystemInfo& wsi)
  {
    std::unique_ptr<SWOGLWindow> window = SWOGLWindow::Create(wsi);
-@@ -97,6 +185,9 @@ bool VideoSoftware::Initialize(const WindowSystemInfo& wsi)
+@@ -97,6 +185,10 @@ bool VideoSoftware::Initialize(const WindowSystemInfo& wsi)
  
    Clipper::Init();
    Rasterizer::Init();
 +  if (Rasterizer::HasBackground())
 +    ShowInBackground(window.get());
 +  Rasterizer::UseFpgaCopies();
++  AsyncPicture::s_own_textures = true;
  
    return InitializeShared(std::make_unique<SWGfx>(std::move(window)),
                            std::make_unique<SWVertexLoader>(), std::make_unique<PerfQuery>(),
-@@ -106,6 +197,11 @@ bool VideoSoftware::Initialize(const WindowSystemInfo& wsi)
+@@ -106,6 +198,12 @@ bool VideoSoftware::Initialize(const WindowSystemInfo& wsi)
  
  void VideoSoftware::Shutdown()
  {
 +  Rasterizer::Sync();
 +  AsyncPicture::s_copy_texture = nullptr;
++  AsyncPicture::s_own_textures = false;
 +  AsyncPicture::s_finish_copies = nullptr;
 +  AsyncPicture::s_copy = nullptr;
 +  AsyncPicture::s_show = nullptr;
@@ -12041,10 +12173,10 @@ index 3abd535..fdf5dc0 100644
  
 diff --git a/Source/Core/VideoCommon/AsyncPicture.h b/Source/Core/VideoCommon/AsyncPicture.h
 new file mode 100644
-index 0000000..2456c27
+index 0000000..8ec09e9
 --- /dev/null
 +++ b/Source/Core/VideoCommon/AsyncPicture.h
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,28 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +// MiSTer port: lets a backend finish and show pictures in the background, while the game goes on.
 +
@@ -12069,6 +12201,9 @@ index 0000000..2456c27
 +                              u32 pixel_format, bool half) = nullptr;
 +// The game is about to be told that drawing is done: everything copied has to be in its memory.
 +inline void (*s_finish_copies)() = nullptr;
++
++// The backend reads textures from the game's memory by itself, so the texture cache need not load them for each batch.
++inline bool s_own_textures = false;
 +}  // namespace AsyncPicture
 diff --git a/Source/Core/VideoCommon/BPStructs.cpp b/Source/Core/VideoCommon/BPStructs.cpp
 index 1bcfb84..75bcee4 100644
@@ -12648,3 +12783,24 @@ index 809b69a..7fdbaa9 100644
      // Doing early return for the opposite case would be cleaner
      // but triggers a false unreachable code warning in MSVC debug builds.
  
+diff --git a/Source/Core/VideoCommon/VertexManagerBase.cpp b/Source/Core/VideoCommon/VertexManagerBase.cpp
+index 7c1f916..7c986ea 100644
+--- a/Source/Core/VideoCommon/VertexManagerBase.cpp
++++ b/Source/Core/VideoCommon/VertexManagerBase.cpp
+@@ -20,6 +20,7 @@
+ #include "Core/System.h"
+ 
+ #include "VideoCommon/AbstractGfx.h"
++#include "VideoCommon/AsyncPicture.h"
+ #include "VideoCommon/BPMemory.h"
+ #include "VideoCommon/BoundingBox.h"
+ #include "VideoCommon/DataReader.h"
+@@ -566,7 +567,7 @@ void VertexManagerBase::Flush()
+   Common::SmallVector<u32, 8> texture_units;
+   std::array<SamplerState, 8> samplers;
+   Common::SmallVector<SubmittedSampledTexture, 8> sampled_textures;
+-  if (!m_cull_all)
++  if (!m_cull_all && !AsyncPicture::s_own_textures)
+   {
+     if (!g_ActiveConfig.bGraphicMods)
+     {

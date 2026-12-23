@@ -9,6 +9,9 @@
 //         word 1 [36]: "from" is a depth buffer, and "to" becomes the texture Dolphin makes of it with copy format
 //         RG8 (Z16R) read back as IA8: red, green and blue are depth bits 23:16, alpha is bits 15:8.
 //         The list after it must have word 5 [48] clear, or it may find old texels in the cache.
+//         word 1 [37]: "from" is a colour picture, and "to" becomes the texture Dolphin makes of it. [38] half size (the
+//         mean of 2x2 pixels), [39] RGB565 (else RGBA8), [40] the picture has 8 bits a channel (else 6).
+//         Then word 5 [41:32] is the words a row to write (a multiple of 64) and [25:16] the rows to write.
 //   word 2 (ARM)  fill rectangle: x0 [11:0], y0 [27:16], x1 [43:32], y1 [59:48] (x even, end exclusive)
 //   word 3 (ARM)  [31:0] fill colour, as stored in memory
 //   word 4 (FPGA) [31:0] last command done, [63:32] heartbeat (counts every poll)
@@ -92,7 +95,7 @@ localparam S_WAIT = 0, S_RD = 1, S_RDATA = 2, S_CHECK = 3, S_FILLSET = 4, S_FILL
            S_REPORT = 6, S_RPT2 = 7, S_RPT3 = 8, S_RPT4 = 9,
            S_LOADRD = 10, S_LOADDATA = 11, S_CLEAR = 12, S_SCANA = 13, S_SCANW = 14, S_SCANB = 15,
            S_TRILOAD = 16, S_RASTER = 17, S_DRAIN = 18, S_OUTPRE = 19, S_OUTSTART = 20, S_OUTRUN = 21,
-           S_NEXTTILE = 22, S_TAGCLR = 23, S_ROWSCAN = 24, S_TILESCAN = 25, S_TLOAD = 26, S_CPRD = 27, S_CPW0 = 28, S_CPW1 = 29, S_CPW2 = 30, S_RPTA = 31, S_RPTB = 32;
+           S_NEXTTILE = 22, S_TAGCLR = 23, S_ROWSCAN = 24, S_TILESCAN = 25, S_TLOAD = 26, S_CPRD = 27, S_CPW0 = 28, S_CPW1 = 29, S_CPW2 = 30, S_RPTA = 31, S_RPTB = 32, S_CPDR = 33;
 
 reg  [5:0] st;
 reg [23:0] k_rast, k_stall, k_load, k_out;   // where the time went, for the ARM
@@ -105,6 +108,29 @@ reg [31:0] csrc, cdst, cwaddr;
 reg  [9:0] crow;
 reg        czt;         // this copy turns depth into texels
 wire [63:0] cp_in = czt ? {ddr_dout[47:40], {3{ddr_dout[55:48]}}, ddr_dout[15:8], {3{ddr_dout[23:16]}}} : ddr_dout;
+// The same for colour. Half size: the first of two rows is kept as sums of two neighbours, and the second is added to it as it
+// comes in. A sum of four 6-bit values s becomes 8 bits as s + (s >> 6), and one of 8-bit values as s >> 2, as in Dolphin.
+reg        cco, chalf, c565, cc8, cph;
+reg  [9:0] cwn;
+reg  [2:0] cdr;
+function [31:0] ctex(input [31:0] v);   // the texel of an 8-bit colour
+	ctex = c565 ? {8'hff, v[23:19], v[23:21], v[15:10], v[15:14], v[7:3], v[7:5]} : {cc8 ? 8'hff : v[31:24], v[23:0]};
+endfunction
+function [31:0] cwide(input [31:0] v);  // 6 bits a channel to 8
+	cwide = cc8 ? v : {v[31:26], v[31:30], v[23:18], v[23:22], v[15:10], v[15:14], v[7:2], v[7:6]};
+endfunction
+function [8:0] cadd(input [7:0] a, input [7:0] b);
+	cadd = cc8 ? {1'b0, a} + {1'b0, b} : {3'd0, a[7:2]} + {3'd0, b[7:2]};
+endfunction
+function [7:0] cmean(input [9:0] v);
+	cmean = cc8 ? v[9:2] : v[7:0] + {6'd0, v[7:6]};
+endfunction
+wire [35:0] chs = {cadd(ddr_dout[31:24], ddr_dout[63:56]), cadd(ddr_dout[23:16], ddr_dout[55:48]),
+                   cadd(ddr_dout[15:8], ddr_dout[47:40]), cadd(ddr_dout[7:0], ddr_dout[39:32])};
+wire [63:0] cc_in = chalf ? {28'd0, chs} : {ctex(cwide(ddr_dout[63:32])), ctex(cwide(ddr_dout[31:0]))};
+reg         p1v, p2v, p3v, p4v;
+reg   [9:0] p1i, p2i, p3i, p4i;
+reg  [63:0] p4t;
 wire       cacc = (st == S_CPW2) && ddr_we && !ddr_busy;
 wire [9:0] cidx_n = (st == S_CPW0) ? 10'd0 : (st == S_CPW1 || cacc) ? cidx + 1'd1 : cidx;
 reg [15:0] timer;
@@ -121,7 +147,20 @@ reg        tri_we;
 reg [63:0] tri_wd, tri_q;
 always @(posedge clk) begin
 	if (tri_we) tri_mem[tri_wa] <= tri_wd;
-	tri_q <= tri_mem[(st == S_CPW0 || st == S_CPW1 || st == S_CPW2) ? {4'd0, cidx_n} : tri_ra];
+	tri_q <= tri_mem[(st == S_CPW0 || st == S_CPW1 || st == S_CPW2) ? {4'd0, cidx_n} :
+	                 (st == S_CPRD || st == S_CPDR) ? {4'd0, p1i} : tri_ra];
+end
+reg  [35:0] p1h, p2h;
+reg  [39:0] p3s;
+always @(posedge clk) begin
+	p1v <= (st == S_CPRD) && ddr_dout_ready && chalf && cph;
+	p1i <= crcv; p1h <= chs;
+	p2v <= p1v; p2i <= p1i; p2h <= p1h;        // the first row's sums are in tri_q now
+	p3v <= p2v; p3i <= p2i;
+	p3s <= {{1'b0, p2h[35:27]} + {1'b0, tri_q[35:27]}, {1'b0, p2h[26:18]} + {1'b0, tri_q[26:18]},
+	        {1'b0, p2h[17:9]} + {1'b0, tri_q[17:9]}, {1'b0, p2h[8:0]} + {1'b0, tri_q[8:0]}};
+	p4v <= p3v && p3i[0]; p4i <= p3i;
+	if (p3v) p4t <= {ctex({cmean(p3s[39:30]), cmean(p3s[29:20]), cmean(p3s[19:10]), cmean(p3s[9:0])}), p4t[63:32]};
 end
 
 reg [54:0] bb_mem [0:511];     // bounding box and flags of each triangle
@@ -1004,6 +1043,9 @@ always @(posedge clk) begin
 				csrc <= w2[31:0]; cdst <= w3[31:0];
 				crow <= 0; ciss <= 0; crcv <= 0;
 				czt <= w1[36];
+				cco <= w1[37]; chalf <= w1[37] && w1[38]; c565 <= w1[39]; cc8 <= w1[40];
+				cph <= 0; cdr <= 0;
+				cwn <= w1[37] ? w5[41:32] : w5[9:0];
 				st <= S_CPRD;
 			end
 			else if (w0[31:0] != done_seq && w1[33] &&
@@ -1220,11 +1262,31 @@ always @(posedge clk) begin
 			end
 			if (ddr_dout_ready) begin
 				tri_wa <= {4'd0, crcv};
-				tri_wd <= cp_in;
-				tri_we <= 1;
+				tri_wd <= cco ? cc_in : cp_in;
+				tri_we <= !cph;
 				crcv <= crcv + 1'd1;
-				if (crcv + 1'd1 == w5[9:0]) st <= S_CPW0;
+				if (crcv + 1'd1 == w5[9:0]) begin
+					if (!chalf) st <= S_CPW0;
+					else if (cph) st <= S_CPDR;
+					else begin
+						cph <= 1;
+						csrc <= csrc + w6[47:32];
+						ciss <= 0; crcv <= 0;
+					end
+				end
 			end
+			if (p4v) begin   // (only in a second row, which does not store what comes in)
+				tri_wa <= {5'd0, p4i[9:1]}; tri_wd <= p4t; tri_we <= 1;
+			end
+		end
+
+		// the last texels of a half size row are on their way
+		S_CPDR: begin
+			cdr <= cdr + 1'd1;
+			if (p4v) begin
+				tri_wa <= {5'd0, p4i[9:1]}; tri_wd <= p4t; tri_we <= 1;
+			end
+			if (cdr == 3'd7) st <= S_CPW0;
 		end
 
 		S_CPW0: begin
@@ -1253,12 +1315,12 @@ always @(posedge clk) begin
 				cwaddr <= cwaddr + 32'd512;
 				addr_r <= (cwaddr + 32'd512) >> 3;
 			end
-			if (cwcnt + 1'd1 == w5[9:0]) begin
+			if (cwcnt + 1'd1 == cwn) begin
 				ddr_we <= 0;
 				csrc <= csrc + w6[47:32];
 				cdst <= cdst + w6[63:48];
 				crow <= crow + 1'd1;
-				ciss <= 0; crcv <= 0;
+				ciss <= 0; crcv <= 0; cph <= 0;
 				if (crow + 1'd1 == w5[25:16]) begin
 					done_seq <= w0[31:0];
 					st <= S_REPORT;
