@@ -6,15 +6,23 @@
 //   word 1 (ARM)  [31:0] picture address (bytes), [32] show picture, [33] fill, [34] draw list, [35] copy
 //   copy: word 2 [31:0] from, word 3 [31:0] to (bytes, 8-aligned), word 5 [9:0] words a row (a multiple
 //         of 64, at most 512), [25:16] rows; word 6 [47:32] stride from, [63:48] stride to
+//         word 1 [36]: "from" is a depth buffer, and "to" becomes the texture Dolphin makes of it with copy format
+//         RG8 (Z16R) read back as IA8: red, green and blue are depth bits 23:16, alpha is bits 15:8.
+//         The list after it must have word 5 [48] clear, or it may find old texels in the cache.
 //   word 2 (ARM)  fill rectangle: x0 [11:0], y0 [27:16], x1 [43:32], y1 [59:48] (x even, end exclusive)
 //   word 3 (ARM)  [31:0] fill colour, as stored in memory
 //   word 4 (FPGA) [31:0] last command done, [63:32] heartbeat (counts every poll)
 //   word 5 (ARM)  draw list: [31:0] triangle list address (bytes), [47:32] triangle count (1..512)
+//                 [48] the cached texels are still good (no texture memory was used again since the last list)
 //   word 6 (ARM)  draw target: [31:0] address (bytes), [47:32] stride (bytes), [55:48] tiles across, [63:56] tiles down
 //   word 7 (ARM)  [31:0] clear colour, [55:32] clear depth
 //   word 8 (FPGA) last command: [31:0] clock cycles at 100 MHz, [63:32] pixels written
 //   word 11 (FPGA) last command, in units of 256 clocks: [15:0] drawing, [31:16] waiting for textures,
 //                  [47:32] loading tiles, [63:48] storing tiles
+//   word 12 (FPGA) last command: [31:0] texture lookups, [63:32] cache misses
+//   word 13 (FPGA) last command: [31:0] clocks times texture reads under way (over the misses: how long one takes),
+//                  [63:32] clocks loading the triangle records
+//   word 14 (FPGA) last command: [31:0] triangles drawn, counted once for each tile, [63:32] clocks emptying the cache
 //   word 9 (ARM)  [31:0] depth buffer address (bytes; 4 bytes a pixel, same stride as colour),
 //                 [32] load each tile from memory first (else clear every tile, with or without triangles,
 //                 to word 7), [33] store depth too
@@ -88,10 +96,15 @@ localparam S_WAIT = 0, S_RD = 1, S_RDATA = 2, S_CHECK = 3, S_FILLSET = 4, S_FILL
 
 reg  [5:0] st;
 reg [23:0] k_rast, k_stall, k_load, k_out;   // where the time went, for the ARM
+reg [31:0] k_look, k_miss, k_occ, k_recs, k_tris, k_flush;
+reg  [1:0] rpt_n;
+reg        tags_ok;     // the cache's tags have been cleared since the core started
 reg  [9:0] ciss, crcv, cidx, cwcnt;
 reg  [5:0] cwbeat;
 reg [31:0] csrc, cdst, cwaddr;
 reg  [9:0] crow;
+reg        czt;         // this copy turns depth into texels
+wire [63:0] cp_in = czt ? {ddr_dout[47:40], {3{ddr_dout[55:48]}}, ddr_dout[15:8], {3{ddr_dout[23:16]}}} : ddr_dout;
 wire       cacc = (st == S_CPW2) && ddr_we && !ddr_busy;
 wire [9:0] cidx_n = (st == S_CPW0) ? 10'd0 : (st == S_CPW1 || cacc) ? cidx + 1'd1 : cidx;
 reg [15:0] timer;
@@ -161,32 +174,95 @@ always @(posedge clk) begin
 end
 
 // ---------------------------------------------------------------- texture cache: 1024 lines of 4 words (8 texels)
-reg [63:0] tc_mem [0:4095];
-reg [17:0] tg_mem [0:1023];    // [17] valid, [16:0] line address bits 26:10
-reg [11:0] tc_wa;
-reg  [9:0] tg_wa;
-reg        tc_we, tg_we;
-reg [63:0] tc_wd;
-reg [17:0] tg_wd;
-reg [11:0] tc_ra;              // set by the pipeline (stage T2 address)
+reg [63:0] tc_mem [0:16383];
+reg [17:0] tg_mem [0:4095];    // [17] valid, [16:0] line address bits 26:10
+reg  [11:0] tg_wa;               // for emptying the cache
+reg        tg_we;
 reg [63:0] tc_q;
 reg [17:0] tg_q;
+// Texels are looked up in two steps. The tags are checked early, and a miss asks for its line and claims the tag
+// at once; the pixel then waits in a queue. Its line goes into the cache only when the pixel is at the head of
+// the queue, so pixels before it still find the old line. Up to 32 lines are under way at a time, and pixels go
+// on through the tag check meanwhile.
+reg        vt4, vt5;
+reg        tmode;               // this triangle has a texture
+reg [28:0] wa3, wa4;
+reg [25:0] ln5;                 // line of the pixel before T4's
+reg        tm4, sa4, se4, sb4, sf4;
+wire       hit4 = !tmode || (sa4 ? se4 : sb4 ? sf4 : tm4);   // the newest pixel with the same tag decides
+reg        run;
+wire       miss4 = run && vt4 && !hit4;
+wire [28:0] wa3_n;
 always @(posedge clk) begin
-	if (tc_we) tc_mem[tc_wa] <= tc_wd;
-	if (tg_we) tg_mem[tg_wa] <= tg_wd;
-	tc_q <= tc_mem[tc_ra];
-	tg_q <= tg_mem[tc_ra[11:2]];
+	if (tg_we) tg_mem[tg_wa] <= 18'd0;
+	else if (miss4) tg_mem[wa4[14:3]] <= {1'b1, wa4[28:12]};
+	if (run) tg_q <= tg_mem[wa3_n[14:3]];
+end
+// lines to ask for
+reg [25:0] mq_mem [0:31];
+reg  [5:0] mq_wp, mq_rp;
+wire       mq_any = mq_wp != mq_rp;
+wire [25:0] mq_q = mq_mem[mq_rp[4:0]];
+always @(posedge clk) if (miss4) mq_mem[mq_wp[4:0]] <= wa4[28:3];
+// lines that have arrived
+reg [63:0] rq_mem [0:127];
+reg [63:0] rq_wd, rq_q;
+reg  [7:0] rq_wp, rq_rp;
+reg        rq_we, rq_v;
+// The triangle on its way: registers change in three steps after ld_take, which are the position and slopes at once, the texture
+// 28 steps of the front part later (the old triangle's last pixel is past the tag check then, the new one's first has not
+// reached the wrap), and the back part once all the old triangle's pixels have been through it.
+reg        tpend, bpend;  // texture, back part still to change
+reg  [4:0] tj;            // steps since ld_take
+reg        ttog, btog;    // which of two triangles in turn the tag check and the back part are at
+reg  [4:0] bidle;         // clocks since a pixel went into the back part (it needs 16 at most)
+reg [31:0] m_tbase;
+reg [10:0] m_twm, m_thm;
+reg  [1:0] m_twrs, m_twrt;
+reg        m_tmode;
+reg  [7:0] m_flags;
+reg [63:0] m_w26, m_w27, m_w28;
+reg [175:0] m_tcon;
+// pixels waiting for their texel: {miss, texel address, what goes with the pixel}
+localparam QW = 1 + 15 + 67;  // (and the triangle, one of two in turn, on top)
+reg [QW:0] pq_mem [0:63];
+reg [QW:0] pq_q, pq_wd;
+reg  [6:0] pq_wp, pq_rp;
+reg        pq_we, pq_v;
+reg  [2:0] fc;                  // words of the head's line put into the cache
+wire       pq_miss = pq_q[QW-1];
+wire [14:0] pq_wa = pq_q[QW-2 -: 15];
+wire       fill = pq_v && pq_miss && !fc[2] && rq_v;
+wire       pop = pq_v && pq_q[QW] == btog && (!pq_miss || fc[2]);
+wire [7:0] rq_rpn = rq_rp + fill;
+wire [6:0] pq_rpn = pq_rp + pop;
+reg  [6:0] pq_n;                // pixels in the queue
+reg  [5:0] ml_n;                // lines asked for and not yet used up
+wire       pq_empty = pq_n == 0 && !pq_we;
+always @(posedge clk) begin
+	if (rq_we) rq_mem[rq_wp[6:0]] <= rq_wd;
+	rq_q <= rq_mem[rq_rpn[6:0]];
+	if (pq_we) pq_mem[pq_wp[5:0]] <= pq_wd;
+	pq_q <= pq_mem[pq_rpn[5:0]];
+	if (fill) tc_mem[{pq_wa[14:3], fc[1:0]}] <= rq_q;
+	tc_q <= tc_mem[pq_wa[14:1]];
 end
 
 // ---------------------------------------------------------------- draw list state
 reg  [8:0] ntri, t;
 reg  [4:0] lw;          // word within a triangle while loading
+reg  [9:0] rqn;         // records asked for
+reg [28:0] rq_ad;       // address of the next one
+reg        rq_go;       // there is a next one, and room for it
 reg  [5:0] li;          // counter while reading a triangle from the chip memory
 wire [4:0] lword = li[4:0] - 5'd1;   // word arriving now
 reg  [7:0] tx, ty, ntx, nty;
-reg [10:0] clr;
+reg [12:0] clr;
 reg  [5:0] drain;
 reg  [9:0] ri, nrow, ntl;
+reg  [6:0] ly0, ly1;    // first and last row of tiles that this list's triangles touch
+reg  [6:0] rx0, rx1_;   // first and last tile that this row's triangles touch
+reg        rowout;      // this row of tiles is outside of them
 reg        rv1, rv2, sv1, sv2, sv3, sv4;
 reg  [8:0] ri1, ri2, si3, si4;
 reg  [8:0] k;
@@ -194,7 +270,13 @@ reg [31:0] toff, tilebase, zdelta;
 reg [31:0] tileadr;     // where this tile starts, and the scan's last step: both steady by the end of a scan
 reg  [9:0] nrow4;
 reg  [9:0] lrcv;        // words received while loading a tile: {depth, row, word}
-reg  [6:0] liss;        // row reads asked for
+reg  [4:0] tlo, thi;    // first and last row that this tile's triangles may draw on
+reg        tuc, tuz;    // one of them writes colour, uses depth
+reg  [1:0] lph;         // tile load: 0..2 working out the addresses, 3 loading
+reg        lip, lidone; // asking for depth rows; all asked for
+reg  [4:0] lirow;       // row being asked for
+(* multstyle = "logic" *) reg [20:0] lofs;
+reg [31:0] lzaddr;
 reg [31:0] lissaddr;
 reg        firstclr;
 wire       lwhich = lrcv[9];
@@ -213,8 +295,6 @@ reg [11:0] bx0, by0, gx0, gx1, gy1, px, py;
 reg signed [63:0] er0, er1, er2, ec0, ec1, ec2, k4_0, k4_1, k4_2, kp0, kp1, kp2, kn0, kn1, kn2;
 reg [11:0] bxs, bend;
 reg        issuing, sc_done;
-reg  [3:0] mcnt;
-reg        mon;
 wire signed [63:0] tc0 = ec0 + kp0, tc1 = ec1 + kp1, tc2 = ec2 + kp2;   // best pixel of this group
 wire signed [63:0] tn0 = ec0 + kn0, tn1 = ec1 + kn1, tn2 = ec2 + kn2;   // best pixel of the next group
 wire cand_cur = !tc0[63] && !tc1[63] && !tc2[63];
@@ -225,7 +305,6 @@ reg  [2:0] zfn;
 reg [31:0] tbase;
 reg [10:0] twm, thm;
 reg  [1:0] twrs, twrt;
-reg        tmode;
 reg [23:0] tcc, tac;
 reg  [7:0] trsw, ttsw;
 reg [31:0] tkon;
@@ -236,6 +315,33 @@ reg  [2:0] acmp0, acmp1, bsf, bdf;
 reg  [7:0] aref0, aref1;
 reg  [1:0] alog;
 reg        aon, bon, bsub;
+
+
+// The next triangle: its words arrive here while the present one is drawn.
+reg signed [63:0] n_C0, n_C1, n_C2, n_Z0, n_DZX, n_DZY, n_Q0, n_DQX, n_DQY, n_S0, n_DSX, n_DSY, n_T0, n_DTX, n_DTY;
+reg signed [31:0] n_A0, n_B0, n_A1, n_B1, n_A2, n_B2, n_CR, n_CG, n_CB, n_CA, n_DRX, n_DGX, n_DBX, n_DAX, n_DRY, n_DGY, n_DBY, n_DAY;
+reg signed [63:0] n_er0, n_er1, n_er2, n_k4_0, n_k4_1, n_k4_2, n_kp0, n_kp1, n_kp2, n_kn0, n_kn1, n_kn2;
+reg [11:0] n_bx0, n_by0, n_gx0, n_gx1, n_gy1, n_py, n_bend;
+reg [31:0] n_tbase;
+reg [10:0] n_twm, n_thm;
+reg  [1:0] n_twrs, n_twrt;
+reg        n_tmode;
+reg  [7:0] n_flags;       // {cwr, zwr, zfn, zen}
+reg [63:0] n_w26, n_w27, n_w28;
+reg [175:0] n_tcon;
+reg        btmode;        // tmode for the back part
+reg  [2:0] ls;            // loader: 0 nothing to do, 1..3 reading the tile's list, 4 the words
+reg        ld_rdy;        // the next triangle is complete
+reg  [8:0] ldk, lt;
+reg        kmore;         // the present triangle is not the tile's last
+reg        n_mon;
+reg  [3:0] n_mcnt;
+// word 6 last: its flags belong to the back part, which may still need the ones before
+function [4:0] wseq(input [4:0] i);
+	wseq = i < 5'd6 ? i : i == 5'd31 ? 5'd6 : i + 5'd1;
+endfunction
+wire ld_take = ld_rdy && !tpend && !bpend && (st == S_SCANA || (st == S_DRAIN && drain >= 6'd5 && drain <= 6'd36 && kmore));
+wire [8:0] k_take = st == S_SCANA ? 9'd0 : k + 9'd1;
 
 wire [11:0] sb_x0 = bb_q[11:0];
 wire [11:0] sb_y0 = bb_q[23:12];
@@ -249,7 +355,6 @@ wire [11:0] tl_y1 = tl_y0 + 12'd31;
 // ---------------------------------------------------------------- pixel pipeline
 // Front part (position .. texture cache) stops while the cache fetches a line ("run" low);
 // the back part (combine, depth, write) keeps going and gets empty slots meanwhile.
-wire run;
 // pixels from the scanner wait here for the pipeline, so that a texture stall does not reach the scanner
 reg [11:0] fq_x [0:3], fq_y [0:3];
 reg  [1:0] fq_wp, fq_rp;
@@ -332,21 +437,17 @@ end
 wire [PW-1:0] dl_out = dl[DIVL-1];
 
 // stage T1: wrap; T2: address; T3: cache read; T4: hit known, from registers since it stops everything
-reg        vt1, vt2, vt3, vt4, hit4;
-reg  [2:0] rf_st;          // texture cache refill
+reg        vt1, vt2, vt3;
 reg [PW-2:0] pt1, pt2, pt3, pt4;
-reg [63:0] tc4;
-reg [28:0] wa4;
 reg [10:0] ui1, vi1;
 reg [21:0] lin2;
-reg [28:0] wa3;
-wire       tex_on = tmode;
-wire [28:0] wa3_n = tbase[31:2] + lin2;
-// While stopped: T3's line is read again and again, except once T4's, after it was filled.
-always @* tc_ra = run ? wa3_n[12:1] : rf_st == 3'd4 ? wa4[12:1] : wa3[12:1];
-wire       hit = tg_q == {1'b1, wa3[28:12]};
-wire       stall = vt4 && !hit4;
-assign run = !stall;
+wire       tex_on = btmode;
+assign wa3_n = tbase[31:2] + lin2;
+// after the queue: the texel is read, then registered
+reg        vtx, vty;
+reg        wtx, wty;
+reg [66:0] ptx, pty;
+reg [63:0] tcy;
 
 // back part
 reg        vb1, vb2, vb3;
@@ -450,8 +551,8 @@ always @(posedge clk) begin
 	if (reset) begin fq_wp <= 0; fq_rp <= 0; fq_n <= 0; end
 end
 
-wire [31:0] texel = !tex_on ? 32'hFFFFFFFF : wa4[0] ? tc4[63:32] : tc4[31:0];   // wa4[0] holds the texel within the word
-wire [31:0] cvt = pt4[31:0];
+wire [31:0] texel = !tex_on ? 32'hFFFFFFFF : wty ? tcy[63:32] : tcy[31:0];
+wire [31:0] cvt = pty[31:0];
 
 // ---------------------------------------------------------------- shading (one TEV stage a pass)
 function [31:0] swap4(input [31:0] c, input [7:0] sw);
@@ -497,7 +598,7 @@ reg   [9:0] tv_wa;
 reg         tv_we;
 always @(posedge clk) begin
 	if (tv_we) tv_mem[tv_wa] <= tv_wd;
-	tv_q <= tv_mem[{pt4[64:56], pt4[65]}];
+	tv_q <= tv_mem[{pty[64:56], pty[65]}];
 end
 
 reg         vn1, vn2, vn3, vn4, vn5, vn6;
@@ -541,8 +642,8 @@ wire [23:0] ca24 = {ia[2][7:0], ia[1][7:0], ia[0][7:0]}, cb24 = {ib[2][7:0], ib[
 integer ni;
 always @(posedge clk) begin
 	// 1: the texel and the vertex colour, swapped; the registers arrive
-	vn1 <= vt4 && run;
-	qn1 <= {pt4[66], pt4[65], pt4[64:56], pt4[55:32]};
+	vn1 <= vty;
+	qn1 <= {pty[66], pty[65], pty[64:56], pty[55:32]};
 	txl1 <= swap4(texel, ttsw);
 	ras1 <= swap4(cvt, trsw);
 	// 2: pick the arguments
@@ -677,10 +778,33 @@ always @(posedge clk) begin
 		// T4
 		vt4 <= vt3; pt4 <= pt3;
 		wa4 <= wa3;
+		tm4 <= tg_q == {1'b1, wa3[28:12]};
+		// the two pixels before, whose tags the read above came too early for
+		sa4 <= vt4 && wa3[14:3] == wa4[14:3]; se4 <= wa3[28:15] == wa4[28:15];
+		sb4 <= vt5 && wa3[14:3] == ln5[11:0];  sf4 <= wa3[28:15] == ln5[25:12];
+		vt5 <= vt4; ln5 <= wa4[28:3];
 	end
-	if (run || rf_st == 3'd5) begin
-		hit4 <= !tex_on || hit || !run;
-		tc4 <= tc_q;
+	// into the queue; the pixels and lines on their way are counted, with room for the few still coming
+	pq_we <= run && vt4;
+	pq_wd <= {ttog, !hit4, wa4[14:0], pt4};
+	run <= pq_n < 7'd56 && ml_n < 6'd26;
+	if (miss4) mq_wp <= mq_wp + 1'd1;
+	if (pq_we) pq_wp <= pq_wp + 1'd1;
+	pq_n <= pq_n + (run && vt4) - pop;
+	ml_n <= ml_n + miss4 - (pop && pq_miss);
+	rq_we <= ddr_dout_ready && (st == S_RASTER || st == S_DRAIN);
+	rq_wd <= ddr_dout;
+	if (rq_we) rq_wp <= rq_wp + 1'd1;
+	rq_rp <= rq_rpn;
+	rq_v <= rq_rpn != rq_wp;
+	pq_rp <= pq_rpn;
+	pq_v <= pq_rpn != pq_wp;
+	fc <= pop ? 3'd0 : fc + fill;
+	vtx <= pop; ptx <= pq_q[66:0]; wtx <= pq_wa[0];
+	vty <= vtx; pty <= ptx; wty <= wtx; tcy <= tc_q;
+	if (reset) begin
+		run <= 0; mq_wp <= 0; pq_we <= 0; pq_wp <= 0; pq_rp <= 0; pq_v <= 0; pq_n <= 0; ml_n <= 0;
+		rq_we <= 0; rq_wp <= 0; rq_rp <= 0; rq_v <= 0; fc <= 0; vtx <= 0; vty <= 0; vt5 <= 0;
 	end
 
 	// back stage 1: the shaded pixel; only a triangle's last stage goes further
@@ -712,17 +836,29 @@ reg  [4:0] orow;
 reg  [3:0] obeat;
 wire       oacc = (st == S_OUTRUN) && ddr_we && !ddr_busy;
 wire       olast = (orow == 5'd31) && (obeat == 4'd15);
-assign out_ra = (st == S_OUTPRE) ? 9'd0 : (oacc || st == S_OUTSTART) ? out_idx + 1'd1 : out_idx;
+// rows of the tile that differ from memory: all after a clear, else those drawn on
+reg [31:0] cdirty, zdirty;
+wire [31:0] odirty = owhich ? zdirty : cdirty;
+reg        odn;          // the row after this one is to be written too (steady long before the row ends)
+wire       zwrite = zdraw && zen && zwr;
+always @(posedge clk) begin
+	odn <= orow != 5'd31 && odirty[orow + 5'd1];
+	if (st == S_CLEAR) begin cdirty <= 32'hFFFFFFFF; zdirty <= 32'hFFFFFFFF; end
+	else if (st == S_TLOAD) begin cdirty <= 0; zdirty <= 0; end
+	else begin
+		if (vb6) cdirty[ab6[8:4]] <= 1'b1;
+		if (zwrite) zdirty[ab2[8:4]] <= 1'b1;
+	end
+end
+assign out_ra = (st == S_OUTPRE) ? {orow, 4'd0} : (oacc || st == S_OUTSTART) ? out_idx + 1'd1 : out_idx;
 
-// ---------------------------------------------------------------- cache refill
-reg  [1:0] rf_cnt;
-reg  [2:0] rf_wait;
+reg  [5:0] infl;         // texture lines asked for and not yet arrived
+reg  [1:0] ibt;
 
 // ---------------------------------------------------------------- main state machine
 always @(posedge clk) begin
 	tri_we <= 0;
 	bb_we <= 0;
-	tc_we <= 0;
 	tg_we <= 0;
 
 	rl_we <= 0;
@@ -751,52 +887,45 @@ always @(posedge clk) begin
 	end
 	if (vb6) pixels <= pixels + 1'd1;
 
-	if (st != S_WAIT && st != S_RD && st != S_RDATA && st != S_CHECK) cycles <= cycles + 1'd1;
+	if (st != S_WAIT && st != S_RD && st != S_RDATA && st != S_CHECK && st != S_REPORT && st != S_RPTA && st != S_RPTB &&
+	    st != S_RPT2 && st != S_RPT3 && st != S_RPT4) cycles <= cycles + 1'd1;
 	if (st == S_RASTER || st == S_DRAIN) begin
-		if (stall) k_stall <= k_stall + 1'd1;
+		if (pq_v && !pop) k_stall <= k_stall + 1'd1;
 		else k_rast <= k_rast + 1'd1;
 	end
 	if (st == S_TLOAD) k_load <= k_load + 1'd1;
 	if (cout) k_out <= k_out + 1'd1;
-	if (st == S_CHECK) begin k_rast <= 0; k_stall <= 0; k_load <= 0; k_out <= 0; end
+	// (the last command's numbers stay until the next one, so the ARM may read them late)
+	if (st == S_CHECK && w0[31:0] != done_seq) begin
+		k_rast <= 0; k_stall <= 0; k_load <= 0; k_out <= 0;
+		k_look <= 0; k_miss <= 0; k_occ <= 0; k_recs <= 0; k_tris <= 0; k_flush <= 0;
+	end
+	else begin
+		if (vt4 && run && tex_on) k_look <= k_look + 1'd1;
+		if (miss4) k_miss <= k_miss + 1'd1;
+		k_occ <= k_occ + infl;
+		if (st == S_LOADRD || st == S_LOADDATA) k_recs <= k_recs + 1'd1;
+		if (ld_take) k_tris <= k_tris + 1'd1;
+		if (st == S_TAGCLR) k_flush <= k_flush + 1'd1;
+	end
 
-	// texture cache refill: runs while the front of the pipeline is stopped
-	case (rf_st)
-		0: if (stall) begin
-			addr_r <= {wa4[28:3], 3'b000} >> 1;   // line of 8 texels = 4 words
-			ddr_burst <= 8'd4;
-			ddr_rd <= 1;
-			rf_cnt <= 0;
-			rf_st <= 1;
-		end
-		1: if (!ddr_busy) begin
-			ddr_rd <= 0;
-			rf_st <= 2;
-		end
-		2: if (ddr_dout_ready) begin
-			tc_wa <= {wa4[12:3], rf_cnt};
-			tc_wd <= ddr_dout;
-			tc_we <= 1;
-			rf_cnt <= rf_cnt + 1'd1;
-			if (rf_cnt == 2'd3) begin
-				tg_wa <= wa4[12:3];
-				tg_wd <= {1'b1, wa4[28:12]};
-				tg_we <= 1;
-				rf_wait <= 0;
-				rf_st <= 3;
+	// texture lines: asked for as they are missed, without waiting for the ones before
+	if (st == S_RASTER || st == S_DRAIN) begin
+		if (!ddr_rd || !ddr_busy) begin
+			ddr_rd <= mq_any;
+			if (mq_any) begin
+				addr_r <= {1'b0, mq_q, 2'b00};
+				ddr_burst <= 8'd4;
+				mq_rp <= mq_rp + 1'd1;
 			end
 		end
-		3: begin
-			rf_wait <= rf_wait + 1'd1;
-			if (rf_wait == 3'd4) rf_st <= 4;
-		end
-		4: rf_st <= 5;      // T4's texel is being read
-		5: rf_st <= 0;      // and goes to T4, while T3's is read
-	endcase
+		if (ddr_dout_ready) ibt <= ibt + 1'd1;
+		infl <= infl + (ddr_rd && !ddr_busy) - (ddr_dout_ready && ibt == 2'd3);
+	end
 
 	if (reset) begin
 		st <= S_WAIT;
-		rf_st <= 0;
+		mq_rp <= 0; infl <= 0; ibt <= 0;
 		ddr_rd <= 0;
 		ddr_we <= 0;
 		fb_en <= 0;
@@ -806,6 +935,7 @@ always @(posedge clk) begin
 		fb_stride <= 14'd2560;
 		done_seq <= 0;
 		first <= 1;
+		tags_ok <= 0;
 		beat <= 0;
 		timer <= 0;
 		cycles <= 0;
@@ -852,8 +982,7 @@ always @(posedge clk) begin
 			fb_height <= w10[27:16] != 0 ? w10[27:16] : 12'd480;
 			fb_stride <= w10[45:32] != 0 ? w10[45:32] : 14'd2560;
 			beat <= beat + 1'd1;
-			cycles <= 0;
-			pixels <= 0;
+			if (w0[31:0] != done_seq) begin cycles <= 0; pixels <= 0; end
 			first <= 0;
 			if (w0[63:32] != MAGIC) st <= S_REPORT;
 			else if (first) begin
@@ -869,11 +998,12 @@ always @(posedge clk) begin
 				toff <= 0;
 				zdelta <= w9[31:0] - w6[31:0];
 				clr <= 0;
-				st <= S_TAGCLR;
+				st <= (w5[48] && tags_ok) ? S_LOADRD : S_TAGCLR;
 			end
 			else if (w0[31:0] != done_seq && w1[35] && w5[9:0] != 0 && w5[25:16] != 0) begin
 				csrc <= w2[31:0]; cdst <= w3[31:0];
 				crow <= 0; ciss <= 0; crcv <= 0;
+				czt <= w1[36];
 				st <= S_CPRD;
 			end
 			else if (w0[31:0] != done_seq && w1[33] &&
@@ -920,55 +1050,75 @@ always @(posedge clk) begin
 
 		// ---- draw list: forget cached texels (the ARM may have changed them), copy the triangles in
 		S_TAGCLR: begin
-			tg_wa <= clr[9:0];
-			tg_wd <= 0;
-			tg_we <= 1;
+			tg_wa <= clr[11:0];
+				tg_we <= 1;
 			clr <= clr + 1'd1;
-			if (clr == 11'd1023) st <= S_LOADRD;
+			if (clr == 13'd4095) begin tags_ok <= 1; st <= S_LOADRD; end
 		end
 
 		S_LOADRD: begin
-			addr_r <= w5[31:3] + {t, 5'd0};
-			ddr_burst <= 8'd32;
-			ddr_rd <= 1;
 			lw <= 0;
-			if (ddr_rd && !ddr_busy) begin
-				ddr_rd <= 0;
-				st <= S_LOADDATA;
-			end
+			rqn <= 0;
+			ly0 <= 7'h7f; ly1 <= 0;
+			rq_ad <= w5[31:3];
+			rq_go <= 0;
+			st <= S_LOADDATA;
 		end
 
-		S_LOADDATA: if (ddr_dout_ready) begin
-			tri_wa <= {t, lw};
-			tri_wd <= ddr_dout;
-			tri_we <= 1;
-			bb_wa <= t;
-			bb_we <= (lw == 5'd6);
-			lw <= lw + 1'd1;
-			if (lw == 5'd31) begin
-				if (t == ntri) begin
-					ri <= 0; nrow <= 0; rv1 <= 0; rv2 <= 0;
-					st <= S_ROWSCAN;
+		// the records are asked for ahead, at most 16 under way, while the earlier ones arrive
+		S_LOADDATA: begin
+			rq_go <= rqn <= {1'b0, ntri} && rqn - {1'b0, t} < 10'd16;
+			if (ddr_rd) begin
+				if (!ddr_busy) begin
+					ddr_rd <= 0;
+					rqn <= rqn + 1'd1;
+					rq_ad <= rq_ad + 29'd32;
+					rq_go <= 0;       // worked out again for the next one
 				end
-				else begin
-					t <= t + 1'd1;
-					st <= S_LOADRD;
+			end
+			else if (rq_go) begin
+				addr_r <= rq_ad;
+				ddr_burst <= 8'd32;
+				ddr_rd <= 1;
+			end
+			if (ddr_dout_ready) begin
+				tri_wa <= {t, lw};
+				tri_wd <= ddr_dout;
+				tri_we <= 1;
+				bb_wa <= t;
+				bb_we <= (lw == 5'd6);
+				lw <= lw + 1'd1;
+				if (lw == 5'd6) begin
+					if (ddr_dout[23:17] < ly0) ly0 <= ddr_dout[23:17];
+					if (ddr_dout[47:41] > ly1) ly1 <= ddr_dout[47:41];
+				end
+				if (lw == 5'd31) begin
+					if (t == ntri) begin
+						ri <= 0; nrow <= 0; rv1 <= 0; rv2 <= 0;
+						st <= S_ROWSCAN;
+					end
+					else t <= t + 1'd1;
 				end
 			end
 		end
 
 		// ---- triangles touching this row of tiles (one a clock)
-		S_ROWSCAN: begin
+		S_ROWSCAN: if (w9[32] && ri == 1 && rowout) st <= S_NEXTTILE;   // nothing in it (a clear visits every tile)
+		else begin
+			rowout <= ty[6:0] < ly0 || ty[6:0] > ly1;
+			if (ri == 0) begin rx0 <= 7'h7f; rx1_ <= 0; end
 			bb_ra <= ri[8:0];
 			rv1 <= ri <= {1'b0, ntri}; ri1 <= ri[8:0];
 			rv2 <= rv1; ri2 <= ri1;
 			if (rv2 && sb_y0 <= tl_y1 && sb_y1 >= tl_y0) begin
 				rl_wa <= nrow[8:0]; rl_wd <= ri2; rl_we <= 1;
 				nrow <= nrow + 1'd1;
+				if (sb_x0[11:5] < rx0) rx0 <= sb_x0[11:5];
+				if (sb_x1[11:5] > rx1_) rx1_ <= sb_x1[11:5];
 			end
 			ri <= ri + 1'd1;
 			if (ri == {1'b0, ntri} + 10'd3) begin
-				tx <= 0;
+				tx <= w9[32] ? {1'b0, rx0} : 8'd0;
 				if (nrow == 0 && w9[32]) st <= S_NEXTTILE;   // goes on to the next row (a clear visits every tile)
 				else begin
 					ri <= 0; ntl <= 0; sv1 <= 0; sv2 <= 0; sv3 <= 0; sv4 <= 0;
@@ -986,6 +1136,15 @@ always @(posedge clk) begin
 			si4 <= si3; sv4 <= sv3;
 			if (sv4 && sb_x0 <= tl_x1 && sb_x1 >= tl_x0) begin
 				tl_wa <= ntl[8:0]; tl_wd <= {si4, bb_q}; tl_we <= 1;
+				if (ntl == 0) begin
+					tlo <= sb_y0 > tl_y0 ? sb_y0[4:0] : 5'd0; thi <= sb_y1 < tl_y1 ? sb_y1[4:0] : 5'd31;
+					tuc <= bb_q[53]; tuz <= bb_q[48];
+				end
+				else begin
+					if (sb_y0 <= tl_y0) tlo <= 0; else if (sb_y0[4:0] < tlo) tlo <= sb_y0[4:0];
+					if (sb_y1 >= tl_y1) thi <= 5'd31; else if (sb_y1[4:0] > thi) thi <= sb_y1[4:0];
+					tuc <= tuc | bb_q[53]; tuz <= tuz | bb_q[48];
+				end
 				ntl <= ntl + 1'd1;
 				if (ntl == 0)
 					firstclr <= bb_q[54] && bb_q[48] && bb_q[51:49] == 3'd7 && bb_q[52] && bb_q[53] &&
@@ -999,8 +1158,7 @@ always @(posedge clk) begin
 				rowbase <= tileadr;
 				k <= 0;
 				clr <= 0;
-				lrcv <= 0; liss <= 0;
-				lissaddr <= tileadr;
+				lph <= 0;
 				if (ntl == 0 && w9[32]) st <= S_NEXTTILE;
 				else if (ntl != 0 && firstclr) st <= S_SCANA;   // the clear covers it all
 				else if (w9[32]) st <= S_TLOAD;
@@ -1008,25 +1166,45 @@ always @(posedge clk) begin
 			end
 		end
 
-		// ---- bring the tile in from memory: colour rows, then depth rows
-		// ---- bring the tile in from memory: ask for all 64 rows (colour, then depth) without waiting
-		S_TLOAD: begin
-			if (ddr_rd && !ddr_busy) begin
-				liss <= liss + 1'd1;
-				lissaddr <= (liss == 7'd31) ? tilebase + zdelta : lissaddr + w6[47:32];
-				addr_r <= ((liss == 7'd31) ? tilebase + zdelta : lissaddr + w6[47:32]) >> 3;
-				if (liss == 7'd63) ddr_rd <= 0;
+		// ---- bring the tile in from memory: ask for the rows needed (colour, then depth) without waiting
+		S_TLOAD: case (lph)
+			0: begin lofs <= w6[47:32] * tlo; lph <= 1; end
+			1: begin lissaddr <= tilebase + lofs; lph <= 2; end
+			2: begin
+				lzaddr <= lissaddr + zdelta;
+				if (!tuc) lissaddr <= lissaddr + zdelta;
+				lip <= !tuc; lidone <= 0; lirow <= tlo;
+				lrcv <= {!tuc, tlo, 4'd0};
+				lph <= 3;
+				if (!tuc && !tuz) st <= S_SCANA;
 			end
-			else if (!ddr_rd && liss < 7'd64) begin
-				addr_r <= lissaddr >> 3;
-				ddr_burst <= 8'd16;
-				ddr_rd <= 1;
+			3: begin
+				if (ddr_rd && !ddr_busy) begin
+					lirow <= lirow + 1'd1;
+					lissaddr <= lissaddr + w6[47:32];
+					addr_r <= (lissaddr + w6[47:32]) >> 3;
+					if (lirow == thi) begin
+						if (!lip && tuz) begin
+							lip <= 1; lirow <= tlo;
+							lissaddr <= lzaddr; addr_r <= lzaddr >> 3;
+						end
+						else begin ddr_rd <= 0; lidone <= 1; end
+					end
+				end
+				else if (!ddr_rd && !lidone) begin
+					addr_r <= lissaddr >> 3;
+					ddr_burst <= 8'd16;
+					ddr_rd <= 1;
+				end
+				if (ddr_dout_ready) begin
+					lrcv <= lrcv + 1'd1;
+					if (lrcv[8:0] == {thi, 4'd15}) begin
+						if (!lwhich && tuz) lrcv <= {1'b1, tlo, 4'd0};
+						else st <= S_SCANA;
+					end
+				end
 			end
-			if (ddr_dout_ready) begin
-				lrcv <= lrcv + 1'd1;
-				if (lrcv == 10'd1023) st <= S_SCANA;
-			end
-		end
+		endcase
 
 		// ---- copy a picture, a row at a time through the triangle memory
 		S_CPRD: begin
@@ -1042,7 +1220,7 @@ always @(posedge clk) begin
 			end
 			if (ddr_dout_ready) begin
 				tri_wa <= {4'd0, crcv};
-				tri_wd <= ddr_dout;
+				tri_wd <= cp_in;
 				tri_we <= 1;
 				crcv <= crcv + 1'd1;
 				if (crcv + 1'd1 == w5[9:0]) st <= S_CPW0;
@@ -1095,110 +1273,15 @@ always @(posedge clk) begin
 				if (ntl == 0) begin
 					// no triangles here: write the cleared tile straight out
 					owhich <= 0;
-					rowbase <= tilebase;
+					rowbase <= tilebase; orow <= 0;
 					st <= S_OUTPRE;
 				end
 				else st <= S_SCANA;
 			end
 		end
 
-		// ---- draw this tile's triangles
-		S_SCANA: begin
-			tl_ra <= k;
-			st <= S_SCANW;
-		end
-
-		S_SCANW: st <= S_SCANB;
-
-		S_SCANB: begin
-			t <= tl_q[63:55];
-			gx0 <= lb_x0 > tl_x0 ? lb_x0 : tl_x0;
-			gx1 <= lb_x1 < tl_x1 ? lb_x1 : tl_x1;
-			py  <= lb_y0 > tl_y0 ? lb_y0 : tl_y0;
-			gy1 <= lb_y1 < tl_y1 ? lb_y1 : tl_y1;
-			li <= 0;
-			tri_ra <= {tl_q[63:55], 5'd0};
-			st <= S_TRILOAD;
-		end
-		S_TRILOAD: begin
-			li <= li + 1'd1;
-			if (mon) begin
-				// er += A * gx0 + B * gy0, one bit of each a clock
-				er0 <= er0 + (gx0[mcnt] ? ($signed({{32{A0[31]}}, A0}) <<< mcnt) : 64'sd0) + (py[mcnt] ? ($signed({{32{B0[31]}}, B0}) <<< mcnt) : 64'sd0);
-				er1 <= er1 + (gx0[mcnt] ? ($signed({{32{A1[31]}}, A1}) <<< mcnt) : 64'sd0) + (py[mcnt] ? ($signed({{32{B1[31]}}, B1}) <<< mcnt) : 64'sd0);
-				er2 <= er2 + (gx0[mcnt] ? ($signed({{32{A2[31]}}, A2}) <<< mcnt) : 64'sd0) + (py[mcnt] ? ($signed({{32{B2[31]}}, B2}) <<< mcnt) : 64'sd0);
-				mcnt <= mcnt + 1'd1;
-				if (mcnt == 4'd11) mon <= 0;
-				// steps of the scanner
-				k4_0 <= $signed({{32{A0[31]}}, A0}) <<< 2; k4_1 <= $signed({{32{A1[31]}}, A1}) <<< 2; k4_2 <= $signed({{32{A2[31]}}, A2}) <<< 2;
-				kp0 <= A0 > 0 ? $signed({{32{A0[31]}}, A0}) * 3 : 64'sd0;
-				kp1 <= A1 > 0 ? $signed({{32{A1[31]}}, A1}) * 3 : 64'sd0;
-				kp2 <= A2 > 0 ? $signed({{32{A2[31]}}, A2}) * 3 : 64'sd0;
-			end
-			else begin
-				kn0 <= k4_0 + kp0; kn1 <= k4_1 + kp1; kn2 <= k4_2 + kp2;
-			end
-			tri_ra <= {t, li[4:0] + 5'd1};
-			if (li != 0) begin
-				case (lword)
-					0:  {B0, A0} <= tri_q;
-					1:  C0 <= tri_q;
-					2:  {B1, A1} <= tri_q;
-					3:  C1 <= tri_q;
-					4:  {B2, A2} <= tri_q;
-					5:  C2 <= tri_q;
-					6:  begin
-					    	mon <= 1; mcnt <= 0;
-					    	er0 <= C0; er1 <= C1; er2 <= C2;
-					    	bx0 <= tri_q[11:0]; by0 <= tri_q[23:12];
-					    	zen <= tri_q[48]; zfn <= tri_q[51:49]; zwr <= tri_q[52]; cwr <= tri_q[53];
-					    end
-					7:  Z0 <= tri_q;
-					8:  DZX <= tri_q;
-					9:  DZY <= tri_q;
-					10: {DRX, CR} <= tri_q;
-					11: {DGX, CG} <= tri_q;
-					12: {DBX, CB} <= tri_q;
-					13: {DAX, CA} <= tri_q;
-					14: {DGY, DRY} <= tri_q;
-					15: {DAY, DBY} <= tri_q;
-					16: begin
-					    	tbase <= tri_q[31:0]; twm <= tri_q[42:32]; thm <= tri_q[53:43];
-					    	twrs <= tri_q[55:54]; twrt <= tri_q[57:56]; tmode <= tri_q[58];
-					    end
-					17: Q0 <= tri_q;
-					18: DQX <= tri_q;
-					19: DQY <= tri_q;
-					20: S0 <= tri_q;
-					21: DSX <= tri_q;
-					22: DSY <= tri_q;
-					23: T0 <= tri_q;
-					24: DTX <= tri_q;
-					25: DTY <= tri_q;
-					26: begin
-					    	acmp0 <= tri_q[2:0]; aref0 <= tri_q[10:3]; acmp1 <= tri_q[13:11]; aref1 <= tri_q[21:14];
-					    	alog <= tri_q[23:22]; aon <= tri_q[24]; bsf <= tri_q[27:25]; bdf <= tri_q[30:28];
-					    	bon <= tri_q[31]; bsub <= tri_q[32];
-					    end
-					27: {ttsw, trsw, tac, tcc} <= tri_q;
-					28: begin
-					    	tkon <= tri_q[31:0]; tfirst <= tri_q[32]; tlast <= tri_q[33]; tearly <= tri_q[34];
-					    	akeep <= tri_q[35]; ckeep <= tri_q[36]; afix <= tri_q[37]; afixv <= tri_q[45:38];
-					    end
-					29: tcon[63:0] <= tri_q;
-					30: tcon[127:64] <= tri_q;
-					31: begin
-					    	tcon[175:128] <= tri_q[47:0];
-					    	px <= gx0; bxs <= gx0;
-					    	bend <= (gx0 + 12'd3 < gx1) ? gx0 + 12'd3 : gx1;
-					    	ec0 <= er0; ec1 <= er1; ec2 <= er2;
-					    	issuing <= 0; sc_done <= 0;
-					    	st <= S_RASTER;
-					    end
-					default: ;
-				endcase
-			end
-		end
+		// ---- draw this tile's triangles: the first one is on its way already (see the loader)
+		S_SCANA: ;
 
 		S_RASTER: if (sc_done) begin
 			if (fq_n == 0) begin
@@ -1231,28 +1314,44 @@ always @(posedge clk) begin
 			end
 		end
 
-		// let the pipeline empty, then the next triangle, or write the tile out
-		S_DRAIN: if (run) begin
-			drain <= drain + 1'd1;
-			if (drain == DIVL + 25) begin
-				if ({1'b0, k} + 10'd1 == ntl) begin
-					owhich <= 0;
-					rowbase <= tilebase;
-					st <= S_OUTPRE;
+		// The next triangle starts as soon as the first three stages are empty (ld_take). After the last one the front part,
+		// the queue and the back part are given time to empty, then the tile is written out.
+		S_DRAIN: begin
+			if (drain < 6'd36) begin
+				if (run) drain <= drain + 1'd1;
+			end
+			else if (drain == 6'd36) begin
+				if (pq_empty && !tpend && !bpend) begin
+					if (!kmore) drain <= drain + 1'd1;
+					// else: goes on when ld_take
 				end
-				else begin
-					k <= k + 1'd1;
-					st <= S_SCANA;
+			end
+			else begin
+				drain <= drain + 1'd1;
+				if (drain == 6'd58) begin
+					owhich <= 0;
+					rowbase <= tilebase; orow <= 0;
+					st <= S_OUTPRE;
 				end
 			end
 		end
 
 		// ---- write the tile out: 32 rows of 16 words
 		S_OUTPRE: begin
-			out_idx <= 0;
-			orow <= 0;
+			out_idx <= {orow, 4'd0};
 			obeat <= 0;
-			st <= S_OUTSTART;
+			if (odirty[orow]) st <= S_OUTSTART;
+			else if (orow == 5'd31 || odirty == 0) begin
+				if (!owhich && w9[33]) begin
+					owhich <= 1; orow <= 0;
+					rowbase <= tilebase + zdelta;
+				end
+				else st <= S_NEXTTILE;
+			end
+			else begin
+				orow <= orow + 1'd1;
+				rowbase <= rowbase + w6[47:32];
+			end
 		end
 
 		S_OUTSTART: begin
@@ -1273,10 +1372,14 @@ always @(posedge clk) begin
 				rowbase <= rowbase + w6[47:32];
 				addr_r <= (rowbase + w6[47:32]) >> 3;
 			end
+			if (obeat == 4'd15 && !olast && !odn) begin
+				ddr_we <= 0;
+				st <= S_OUTPRE;      // over the rows that nothing was drawn on
+			end
 			if (olast) begin
 				ddr_we <= 0;
 				if (!owhich && w9[33]) begin
-					owhich <= 1;
+					owhich <= 1; orow <= 0;
 					rowbase <= tilebase + zdelta;
 					st <= S_OUTPRE;
 				end
@@ -1286,7 +1389,7 @@ always @(posedge clk) begin
 
 		S_NEXTTILE: begin
 			ri <= 0; ntl <= 0; sv1 <= 0; sv2 <= 0; sv3 <= 0; sv4 <= 0;
-			if ((nrow != 0 || !w9[32]) && tx + 1'd1 < ntx) begin
+			if ((nrow != 0 && tx[6:0] < rx1_ || !w9[32]) && tx + 1'd1 < ntx) begin
 				tx <= tx + 1'd1;
 				st <= S_TILESCAN;
 			end
@@ -1308,15 +1411,20 @@ always @(posedge clk) begin
 		// ---- tell the ARM
 		S_REPORT: begin
 			addr_r <= CTRL + 29'd11;
-			ddr_burst <= 8'd1;
+			ddr_burst <= 8'd4;
+			rpt_n <= 0;
 			ddr_din <= {k_out[23:8], k_load[23:8], k_stall[23:8], k_rast[23:8]};
 			ddr_we <= 1;
 			st <= S_RPTA;
 		end
 
 		S_RPTA: if (!ddr_busy) begin
-			ddr_we <= 0;
-			st <= S_RPTB;
+			rpt_n <= rpt_n + 1'd1;
+			ddr_din <= rpt_n == 0 ? {k_miss, k_look} : rpt_n == 1 ? {k_recs, k_occ} : {k_flush, k_tris};
+			if (rpt_n == 2'd3) begin
+				ddr_we <= 0;
+				st <= S_RPTB;
+			end
 		end
 
 		S_RPTB: begin
@@ -1347,6 +1455,190 @@ always @(posedge clk) begin
 
 		default: st <= S_WAIT;
 	endcase
+	// ---- the loader
+	if (n_mon) begin
+		// er += A * gx0 + B * gy0, one bit of each a clock
+		n_er0 <= n_er0 + (n_gx0[n_mcnt] ? ($signed({{32{n_A0[31]}}, n_A0}) <<< n_mcnt) : 64'sd0) + (n_py[n_mcnt] ? ($signed({{32{n_B0[31]}}, n_B0}) <<< n_mcnt) : 64'sd0);
+		n_er1 <= n_er1 + (n_gx0[n_mcnt] ? ($signed({{32{n_A1[31]}}, n_A1}) <<< n_mcnt) : 64'sd0) + (n_py[n_mcnt] ? ($signed({{32{n_B1[31]}}, n_B1}) <<< n_mcnt) : 64'sd0);
+		n_er2 <= n_er2 + (n_gx0[n_mcnt] ? ($signed({{32{n_A2[31]}}, n_A2}) <<< n_mcnt) : 64'sd0) + (n_py[n_mcnt] ? ($signed({{32{n_B2[31]}}, n_B2}) <<< n_mcnt) : 64'sd0);
+		n_mcnt <= n_mcnt + 1'd1;
+		if (n_mcnt == 4'd11) n_mon <= 0;
+		// steps of the scanner
+		n_k4_0 <= $signed({{32{n_A0[31]}}, n_A0}) <<< 2;
+		n_kp0 <= n_A0 > 0 ? $signed({{32{n_A0[31]}}, n_A0}) * 3 : 64'sd0;
+		n_k4_1 <= $signed({{32{n_A1[31]}}, n_A1}) <<< 2;
+		n_kp1 <= n_A1 > 0 ? $signed({{32{n_A1[31]}}, n_A1}) * 3 : 64'sd0;
+		n_k4_2 <= $signed({{32{n_A2[31]}}, n_A2}) <<< 2;
+		n_kp2 <= n_A2 > 0 ? $signed({{32{n_A2[31]}}, n_A2}) * 3 : 64'sd0;
+	end
+	else begin
+		n_kn0 <= n_k4_0 + n_kp0; n_kn1 <= n_k4_1 + n_kp1; n_kn2 <= n_k4_2 + n_kp2;
+	end
+	case (ls)
+		1: begin tl_ra <= ldk; ls <= 2; end
+		2: ls <= 3;
+		3: begin
+			lt <= tl_q[63:55];
+			n_gx0 <= lb_x0 > tl_x0 ? lb_x0 : tl_x0;
+			n_gx1 <= lb_x1 < tl_x1 ? lb_x1 : tl_x1;
+			n_py  <= lb_y0 > tl_y0 ? lb_y0 : tl_y0;
+			n_gy1 <= lb_y1 < tl_y1 ? lb_y1 : tl_y1;
+			li <= 0;
+			tri_ra <= {tl_q[63:55], 5'd0};
+			ls <= 4;
+		end
+		4: begin
+			li <= li + 1'd1;
+			tri_ra <= {lt, wseq(li[4:0] + 5'd1)};
+			n_bend <= (n_gx0 + 12'd3 < n_gx1) ? n_gx0 + 12'd3 : n_gx1;
+			if (li != 0) begin
+				case (wseq(lword))
+					0:  {n_B0, n_A0} <= tri_q;
+					1:  n_C0 <= tri_q;
+					2:  {n_B1, n_A1} <= tri_q;
+					3:  n_C1 <= tri_q;
+					4:  {n_B2, n_A2} <= tri_q;
+					5:  n_C2 <= tri_q;
+					7:  begin
+					    	n_Z0 <= tri_q;
+					    	n_mon <= 1; n_mcnt <= 0;
+					    	n_er0 <= n_C0; n_er1 <= n_C1; n_er2 <= n_C2;
+					    end
+					8:  n_DZX <= tri_q;
+					9:  n_DZY <= tri_q;
+					10: {n_DRX, n_CR} <= tri_q;
+					11: {n_DGX, n_CG} <= tri_q;
+					12: {n_DBX, n_CB} <= tri_q;
+					13: {n_DAX, n_CA} <= tri_q;
+					14: {n_DGY, n_DRY} <= tri_q;
+					15: {n_DAY, n_DBY} <= tri_q;
+					16: begin
+					    	n_tbase <= tri_q[31:0]; n_twm <= tri_q[42:32]; n_thm <= tri_q[53:43];
+					    	n_twrs <= tri_q[55:54]; n_twrt <= tri_q[57:56]; n_tmode <= tri_q[58];
+					    end
+					17: n_Q0 <= tri_q;
+					18: n_DQX <= tri_q;
+					19: n_DQY <= tri_q;
+					20: n_S0 <= tri_q;
+					21: n_DSX <= tri_q;
+					22: n_DSY <= tri_q;
+					23: n_T0 <= tri_q;
+					24: n_DTX <= tri_q;
+					25: n_DTY <= tri_q;
+					26: n_w26 <= tri_q;
+					27: n_w27 <= tri_q;
+					28: n_w28 <= tri_q;
+					29: n_tcon[63:0] <= tri_q;
+					30: n_tcon[127:64] <= tri_q;
+					31: n_tcon[175:128] <= tri_q[47:0];
+					6:  begin
+					    	n_bx0 <= tri_q[11:0]; n_by0 <= tri_q[23:12];
+					    	n_flags <= {2'd0, tri_q[53:48]};
+					    	ld_rdy <= 1;
+					    	ls <= 0;
+					    end
+				endcase
+			end
+		end
+		default: ;
+	endcase
+	if (st == S_TILESCAN && ri != 0 && ri == nrow4 && ntl != 0) begin
+		ldk <= 0;
+		ls <= 1;
+	end
+	if (ld_take) begin
+		k <= k_take;
+		st <= S_RASTER;
+		C0 <= n_C0;
+		C1 <= n_C1;
+		C2 <= n_C2;
+		Z0 <= n_Z0;
+		DZX <= n_DZX;
+		DZY <= n_DZY;
+		Q0 <= n_Q0;
+		DQX <= n_DQX;
+		DQY <= n_DQY;
+		S0 <= n_S0;
+		DSX <= n_DSX;
+		DSY <= n_DSY;
+		T0 <= n_T0;
+		DTX <= n_DTX;
+		DTY <= n_DTY;
+		A0 <= n_A0;
+		B0 <= n_B0;
+		A1 <= n_A1;
+		B1 <= n_B1;
+		A2 <= n_A2;
+		B2 <= n_B2;
+		CR <= n_CR;
+		CG <= n_CG;
+		CB <= n_CB;
+		CA <= n_CA;
+		DRX <= n_DRX;
+		DGX <= n_DGX;
+		DBX <= n_DBX;
+		DAX <= n_DAX;
+		DRY <= n_DRY;
+		DGY <= n_DGY;
+		DBY <= n_DBY;
+		DAY <= n_DAY;
+		er0 <= n_er0;
+		er1 <= n_er1;
+		er2 <= n_er2;
+		k4_0 <= n_k4_0;
+		k4_1 <= n_k4_1;
+		k4_2 <= n_k4_2;
+		kp0 <= n_kp0;
+		kp1 <= n_kp1;
+		kp2 <= n_kp2;
+		kn0 <= n_kn0;
+		kn1 <= n_kn1;
+		kn2 <= n_kn2;
+		bx0 <= n_bx0;
+		by0 <= n_by0;
+		gx0 <= n_gx0;
+		gx1 <= n_gx1;
+		gy1 <= n_gy1;
+		py <= n_py;
+		bend <= n_bend;
+		m_tbase <= n_tbase; m_twm <= n_twm; m_thm <= n_thm; m_twrs <= n_twrs; m_twrt <= n_twrt; m_tmode <= n_tmode;
+		m_flags <= n_flags; m_w26 <= n_w26; m_w27 <= n_w27; m_w28 <= n_w28; m_tcon <= n_tcon;
+		tpend <= 1; bpend <= 1; tj <= 0;
+		kmore <= {1'b0, k_take} + 10'd1 != ntl;
+		ec0 <= n_er0; ec1 <= n_er1; ec2 <= n_er2;
+		px <= n_gx0; bxs <= n_gx0;
+		issuing <= 0; sc_done <= 0;
+		ld_rdy <= 0;
+		ldk <= k_take + 1'd1;
+		ls <= ({1'b0, k_take} + 10'd1 != ntl) ? 3'd1 : 3'd0;
+	end
+	if (tpend && run) begin
+		tj <= tj + 1'd1;
+		if (tj == 5'd27) begin
+			tpend <= 0;
+			ttog <= !ttog;
+			tbase <= m_tbase; twm <= m_twm; thm <= m_thm; twrs <= m_twrs; twrt <= m_twrt; tmode <= m_tmode;
+		end
+	end
+	if (pop) bidle <= 0;
+	else if (!bidle[4]) bidle <= bidle + 1'd1;
+	// all of the old triangle's pixels are through: the queue is empty, or its next pixel is one of the new triangle's
+	if (bpend && !tpend && bidle[4] && (pq_empty || (pq_v && pq_q[QW] != btog))) begin
+		bpend <= 0;
+		btog <= !btog;
+		btmode <= m_tmode;
+		{cwr, zwr, zfn, zen} <= m_flags[5:0];
+		acmp0 <= m_w26[2:0]; aref0 <= m_w26[10:3]; acmp1 <= m_w26[13:11]; aref1 <= m_w26[21:14];
+		alog <= m_w26[23:22]; aon <= m_w26[24]; bsf <= m_w26[27:25]; bdf <= m_w26[30:28];
+		bon <= m_w26[31]; bsub <= m_w26[32];
+		{ttsw, trsw, tac, tcc} <= m_w27;
+		tkon <= m_w28[31:0]; tfirst <= m_w28[32]; tlast <= m_w28[33]; tearly <= m_w28[34];
+		akeep <= m_w28[35]; ckeep <= m_w28[36]; afix <= m_w28[37]; afixv <= m_w28[45:38];
+		tcon <= m_tcon;
+	end
+	if (reset) begin
+		ls <= 0; ld_rdy <= 0; n_mon <= 0; tpend <= 0; bpend <= 0; ttog <= 0; btog <= 0; bidle <= 0; kmore <= 0;
+	end
 end
 
 endmodule
