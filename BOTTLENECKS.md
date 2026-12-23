@@ -106,3 +106,20 @@ The final build through the launcher again, one run each with sound: Luigi's Man
 | multipliers | 98 of 112 | 98 |
 | worst setup / hold slack | 0.417 / 0.254 ns | 0.548 / 0.242 ns |
 | heaviest recorded scene, simulator | 219 ms | 137 ms |
+
+## Drawing mistakes found after this report
+
+In the intro of Luigi's Mansion two crows, their branch and the front door were solid white, and Luigi's own flashlight shadows were
+missing. The pictures above did not show it: they stop before the crows, and were compared with our own earlier pictures, which had the
+mistake too. Fixed, all on the ARM side, the core is the same:
+
+- A texture whose divisor (q) is below zero over the whole triangle was left out, and the core then takes white. The game's shadows
+  use such a texture.
+- A corner without a position (the game divides by zero for its light when a scene has none) became a triangle at depth 0. It is now
+  left out.
+- A vertex colour the game has switched off counted as white instead of black.
+
+After it: self-test 60,000 programs, 0 differ; Animal Crossing 43 pictures, 0 differ; 394 depth copies, 0 differ; Luigi's Mansion 137
+pictures, 7 differ, because the shadows are there now. Four pictures were also drawn by Dolphin's software renderer (low resolution mode); three
+were looked at side by side. The crows and the shadow on the glove are the same there. The two are not equal pixel for pixel: they scale
+and smooth textures in different ways. The 7 old reference pictures are therefore wrong and must not be used again.

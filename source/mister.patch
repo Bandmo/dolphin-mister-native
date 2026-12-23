@@ -4688,10 +4688,10 @@ index a4e9d43..acb0add 100644
  }
 diff --git a/Source/Core/VideoBackends/Software/FastFpga.inl b/Source/Core/VideoBackends/Software/FastFpga.inl
 new file mode 100644
-index 0000000..f53838f
+index 0000000..c6ff9ce
 --- /dev/null
 +++ b/Source/Core/VideoBackends/Software/FastFpga.inl
-@@ -0,0 +1,1458 @@
+@@ -0,0 +1,1464 @@
 +// Drawing on the MiSTer's FPGA (the GCDraw core). Set DOLPHIN_FPGA=1 with the core loaded.
 +// Every triangle and EFB clear goes to the FPGA as a record in a draw list; the EFB lives in
 +// shared memory and comes back to the ARM only when Dolphin needs to read it.
@@ -5608,8 +5608,14 @@ index 0000000..f53838f
 +  const Slope& tts = ts[coord][1];
 +  double qmin, qmax;
 +  box.Range(qs, w[0] * (proj ? z[0] : 1.0), w[1] * (proj ? z[1] : 1.0), w[2] * (proj ? z[2] : 1.0), &qmin, &qmax);
-+  if (!(qmax > 0))
-+    return;
++  // The core divides by positive numbers only. With q below zero everywhere, turn all three signs round: s / q stays.
++  const bool negative = !(qmax > 0);
++  if (negative)
++  {
++    if (!(qmin < 0))
++      return;
++    qmax = -qmin;
++  }
 +  // Mipmap level from texels per pixel
 +  const auto unit = bpmem.tex.GetUnit(P.texmap);
 +  u32 level = 0;
@@ -5652,7 +5658,7 @@ index 0000000..f53838f
 +  if (!addr || l.width <= 0 || l.width > 2048 || l.height <= 0 || l.height > 2048)
 +    return;
 +  // q scaled so its largest value is 2^24; s and t in 1/256 texel of this level.
-+  const double k = 16777216.0 / qmax;
++  const double k = (negative ? -16777216.0 : 16777216.0) / qmax;
 +  const double lv = double(1 << level);
 +  const double st_scale = k * 256.0 * InversePower(level);
 +  // Move the texture by whole periods so the numbers stay small. The middle of the corners is inside.
@@ -5807,7 +5813,7 @@ index 0000000..f53838f
 +        if (P.channel >= 0 && u32(P.channel) < bpmem.genMode.numcolchans)
 +          PlaneFix(cs[P.channel][k], x0, y0, 65536.0, &cb[k], &cdx[k], &cdy[k]);
 +        else
-+          cb[k] = P.channel >= 0 ? 255 << 16 : 0, cdx[k] = cdy[k] = 0;
++          cb[k] = cdx[k] = cdy[k] = 0;  // a colour the game has switched off is black
 +        color[slot][k] = s64(Pack(cb[k], cdx[k]));
 +      }
 +      color[slot][4] = s64(Pack(cdy[0], cdy[1]));
@@ -8924,7 +8930,7 @@ index 0000000..7d42cf4
 +  ctx.drawn += vget_lane_u32(vpadd_u32(drawn, drawn), 0);
 +}
 diff --git a/Source/Core/VideoBackends/Software/Rasterizer.cpp b/Source/Core/VideoBackends/Software/Rasterizer.cpp
-index 2839e05..aa6ff2e 100644
+index 2839e05..fe1b840 100644
 --- a/Source/Core/VideoBackends/Software/Rasterizer.cpp
 +++ b/Source/Core/VideoBackends/Software/Rasterizer.cpp
 @@ -3,23 +3,64 @@
@@ -9448,7 +9454,7 @@ index 2839e05..aa6ff2e 100644
  
    // Start in corner of 2x2 block
    s32 block_minx = minx & ~(BLOCK_SIZE - 1);
-@@ -503,12 +769,145 @@ static void DrawTriangleFrontFace(const OutputVertexData* v0, const OutputVertex
+@@ -503,12 +769,153 @@ static void DrawTriangleFrontFace(const OutputVertexData* v0, const OutputVertex
    }
  }
  
@@ -9588,6 +9594,14 @@ index 2839e05..aa6ff2e 100644
  void DrawTriangleFrontFace(const OutputVertexData* v0, const OutputVertexData* v1,
                             const OutputVertexData* v2)
  {
++  // A corner without a position (Luigi's Mansion divides by zero for its light when a scene has none): graphics cards
++  // draw nothing then. Here it would become a triangle at depth 0.
++  const auto& a = v0->screenPosition;
++  const auto& b = v1->screenPosition;
++  const auto& c = v2->screenPosition;
++  if (std::isnan(a.x + a.y + a.z + b.x + b.y + b.z + c.x + c.y + c.z))
++    return;
++
    INCSTAT(g_stats.this_frame.num_triangles_drawn);
  
 -  for (const auto& scissor : scissors)
