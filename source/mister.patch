@@ -32,6 +32,60 @@ index b98f1b3..7fb68f6 100644
    NullSoundStream.cpp
    NullSoundStream.h
    WaveFile.cpp
+diff --git a/Source/Core/AudioCommon/Mixer.cpp b/Source/Core/AudioCommon/Mixer.cpp
+index 59d8189..c50a11e 100644
+--- a/Source/Core/AudioCommon/Mixer.cpp
++++ b/Source/Core/AudioCommon/Mixer.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <algorithm>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ #include <span>
+ 
+@@ -63,6 +64,10 @@ void Mixer::DoState(PointerWrap& p)
+ // Executed from sound stream thread
+ void Mixer::MixerFifo::Mix(s16* samples, std::size_t num_samples)
+ {
++  static const bool mix_silence = std::getenv("DOLPHIN_MIX_SILENCE") != nullptr;
++  if (!mix_silence && !m_heard.load(std::memory_order_relaxed))
++    return;
++
+   constexpr u32 INDEX_HALF = 0x80000000;
+   constexpr DT_s FADE_IN_RC = DT_s(0.008);
+   constexpr DT_s FADE_OUT_RC = DT_s(0.064);
+diff --git a/Source/Core/AudioCommon/Mixer.h b/Source/Core/AudioCommon/Mixer.h
+index 268ce01..517d5e0 100644
+--- a/Source/Core/AudioCommon/Mixer.h
++++ b/Source/Core/AudioCommon/Mixer.h
+@@ -116,12 +116,16 @@ private:
+ 
+     DOLPHIN_FORCE_INLINE void PushSample(s16 left, s16 right)
+     {
++      if ((left | right) != 0 && !m_heard.load(std::memory_order_relaxed))
++        m_heard.store(true, std::memory_order_relaxed);
+       m_next_buffer[m_next_buffer_index] = {left, right};
+       m_next_buffer_index = (m_next_buffer_index + 1) & GRANULE_MASK;
+ 
+       // The granules overlap by 50%, so we need to enqueue the
+       // next buffer every time we fill half of the samples.
+-      if (m_next_buffer_index == 0 || m_next_buffer_index == m_next_buffer.size() / 2)
++      // Until there is something to hear, nobody takes them out again.
++      if (m_heard.load(std::memory_order_relaxed) &&
++          (m_next_buffer_index == 0 || m_next_buffer_index == m_next_buffer.size() / 2))
+         Enqueue();
+     }
+ 
+@@ -156,6 +160,8 @@ private:
+     std::atomic<bool> m_queue_fading{false};
+     std::atomic<bool> m_queue_looping{false};
+     float m_fade_volume = 1.0;
++    // Whether anything but silence was ever put in. Mixing in silence changes nothing, but costs as much as sound.
++    std::atomic<bool> m_heard{false};
+ 
+     void Enqueue();
+     bool Dequeue(Granule* granule);
 diff --git a/Source/Core/AudioCommon/MrAudioStream.cpp b/Source/Core/AudioCommon/MrAudioStream.cpp
 new file mode 100644
 index 0000000..6137683

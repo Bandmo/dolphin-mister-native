@@ -83,7 +83,16 @@ The way it is really played, one run of about two minutes each: files as install
 | Luigi's Mansion, last four reports | 18.7 % | 24.4 % |
 | Animal Crossing, without the first report | 19.0 % | 25.9 % |
 
-Both are a few points lower than the silent figures above, so sound costs a good part of the speed. Not looked into yet.
+Both are a few points lower than the silent figures above: sound cost Luigi's Mansion 13 % of its speed and Animal Crossing 18 %.
+
+**Fixed after that run.** Dolphin mixed 12 sound sources for every sample (Wii Remotes, Game Boy Advances, a Skylanders portal), used
+or not. Sources that never made a sound are now left out, which cannot change what is heard. With sound on, 3 pairs of runs, no overlap:
+
+| | mixing everything | leaving out silence | |
+|---|---|---|---|
+| Luigi's Mansion, heavy part | 25.2 % | 28.1 % | +12 % |
+| Animal Crossing | 26.1 % | 30.6 % | +17 % |
+| time of the sound thread, Animal Crossing | 29 % of a core | 5 % | |
 
 ## The FPGA core
 
