@@ -17,23 +17,21 @@ MiSTer, but well below full speed, and sound is choppy because of it.
 
 ## Where it ends up, and why it stops here
 
-The build of 22 December 2026, through its own launchers with sound on: the average of the game
-speeds logged in the first 95 seconds, one run each, CPU at 800 MHz, `LOWRES=1`:
+Release v0.3-poc, 23 December 2026, through its own launchers with sound on: the average of the logged game
+speeds, one run each, nobody playing (so title screens and intros), CPU at 800 MHz, `LOWRES=1`:
 
-| Game | ARM only | ARM + GCDraw core |
-| --- | --- | --- |
-| Animal Crossing | 16% (6 to 7% once the game itself runs) | 26% (16 to 20% once the game itself runs) |
-| Luigi's Mansion | 16% | 50% (66 to 70% in the intro, 26 to 42% at the mansion) |
+| Game | ARM only, first 90 seconds | ARM + GCDraw, first 90 seconds | ARM + GCDraw, whole 15 minutes |
+| --- | --- | --- | --- |
+| Animal Crossing | 16% (about 8% once the game itself runs) | 37% | 33% (mostly 26 to 37%) |
+| Luigi's Mansion | 18% | 59% | 43% (24 to 31% in the heavy part of the intro, up to 99% at the title) |
 
-Release v0.3-poc is newer (23 December): a faster core and less work for the ARM took the heavy part of
-Luigi's Mansion's intro from about 19% to 28% and Animal Crossing from about 19% to 30%, sound on, one run each: see
-[`BOTTLENECKS.md`](BOTTLENECKS.md). Other scenes can be much slower: past the title screen of Luigi's Mansion, one
-scene logged on 23 December ran at about 12%.
+Other scenes can be much slower: past the title screen of Luigi's Mansion, one scene logged the same day ran at about
+12%. Where the time goes is in [`BOTTLENECKS.md`](BOTTLENECKS.md).
 
-Drawing on the FPGA makes games two to three times as fast. It does not make games playable, and on this board
+Drawing on the FPGA makes these two games two to four times as fast. It does not make games playable, and on this board
 nothing will: what is left is the ARM translating the GameCube's PowerPC code, and a
-Cortex-A9 at 800 MHz is about 5 times too slow for that. Even with drawing that took no time at all,
-Animal Crossing would reach about 30%. A PowerPC built in this FPGA would run at about 100 MHz,
+Cortex-A9 at 800 MHz is about 5 times too slow for that. In Animal Crossing
+the game's own code is already the limit, not the drawing. A PowerPC built in this FPGA would run at about 100 MHz,
 slower than emulating it. Realistically this board tops out around 40 to 50% in light games.
 
 The way to full speed is a faster ARM next to the FPGA, such as the DE25-Nano's Cortex-A76 cores
