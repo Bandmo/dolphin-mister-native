@@ -68,7 +68,7 @@ into the FPGA two words a clock (1.3 % in the simulator).
 ## Final check of everything together
 
 Translator self-test: 60,000 random programs, 0 differ. Pictures: 180, 0 differ. Depth copies made by the new core: 394 (139 different
-ones), 0 differ from the ARM's. Both games then ran for 15 minutes each without an error: Animal Crossing averaged 34 %, Luigi's
+ones), 0 differ from the same FPGA drawing read back and copied by the ARM. (Against Dolphin's software renderer: not settled yet.) Both games then ran for 15 minutes each without an error: Animal Crossing averaged 34 %, Luigi's
 Mansion's intro kept repeating its heavy part at 27 to 34 %. This build also has the drawing thread stop waiting actively while the graphics
 thread draws; the effect of that on speed was not measured apart.
 
