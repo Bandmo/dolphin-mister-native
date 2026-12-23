@@ -2,8 +2,9 @@
 
 Status, 22 Dec 2026: steps 1 to 4 work on a real MiSTer, as a proof of concept (see the README for
 why it cannot reach full speed). The GCDraw core in `fpga/gcdraw` (Quartus 17.0.2 Lite,
-Template_MiSTer) uses 37% of the FPGA's logic, about 36% of its block memory and 89% of its DSPs, and
-meets timing at 100 MHz.
+Template_MiSTer) uses 35% of the FPGA's logic, 36% of its block memory bits and 98 of its 112 DSPs
+(88%), MiSTer's own framework included; the drawing part alone uses 65 DSPs. It meets timing at
+100 MHz with 0.33 ns to spare.
 
 ## What the core does
 
