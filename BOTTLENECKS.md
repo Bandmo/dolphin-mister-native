@@ -72,6 +72,17 @@ ones), 0 differ from the same FPGA drawing read back and copied by the ARM. (Aga
 Mansion's intro kept repeating its heavy part at 27 to 34 %. This build also has the drawing thread stop waiting actively while the graphics
 thread draws; the effect of that on speed was not measured apart.
 
+## Through the launcher, with sound
+
+The way it is really played, one run of about two minutes each: files as installed on 22 December (v0.3 with core C) against the new ones.
+
+| | installed | new |
+|---|---|---|
+| Luigi's Mansion, last four reports | 18.7 % | 24.4 % |
+| Animal Crossing, without the first report | 19.0 % | 25.9 % |
+
+Both are a few points lower than the silent figures above, so sound costs a good part of the speed. Not looked into yet.
+
 ## The FPGA core
 
 | | installed (C) | new |
