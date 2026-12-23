@@ -9,11 +9,13 @@ GameCube's 3D pictures (see [`fpga/DESIGN.md`](fpga/DESIGN.md)).
 **This is a proof of concept, not a way to play GameCube games.** Games boot and run on a real
 MiSTer, but well below full speed, and sound is choppy because of it.
 
-> **Known problem: the FPGA mode (`Dolphin_GameCube_FPGA`) can freeze the MiSTer**, which then needs a
-> power cycle. The core in release v0.2-poc can also write over memory it should not touch, because at
-> start-up it acts on whatever the memory happens to hold. The source here fixes that, but the freeze
-> still happened with the fixed core on 22 December 2026 and its cause is not known yet. Do not mix
-> this source's core or Dolphin with those of v0.2-poc.
+> **Known problem in release v0.2-poc: it can freeze the MiSTer**, which then needs a power cycle.
+> - Its launchers switch the CPU from 800 MHz to 1 GHz. On our board that switch froze the MiSTer, once
+>   with only the FPGA core loaded and no Dolphin running. Start games with `FAST=0` with that release.
+> - Its FPGA core can also write over memory it should not touch when it starts.
+>
+> The source here no longer changes the CPU speed, and its core has the start-up fix. Do not mix its
+> core or Dolphin with those of v0.2-poc. The speeds below were measured at 1 GHz, so expect less.
 
 ## Where it ends up, and why it stops here
 
@@ -139,7 +141,7 @@ Run it from a terminal to change these:
 | `LOWRES` | 1 | 1 draws 3D and large backgrounds at 320x240, text in full. 0 draws everything in full |
 | `FRAMESKIP` | 1 | Pictures left out after each one drawn. `auto` favours game speed, 0 draws all |
 | `DUALCORE` | 0 | 1 runs the game's processor and the graphics commands on separate cores: 10 to 30% faster in fights, about 40% slower in menus |
-| `FAST` | 1 | While the game runs, pauses MiSTer's own menu program (it uses about half a CPU core) and runs the CPU at 1 GHz instead of 800 MHz (a mild overclock, as in DreamSTer). Both go back to normal when Dolphin stops. 0 leaves them alone |
+| `FAST` | 1 | While the game runs, pauses MiSTer's own menu program (it uses about half a CPU core). It carries on when Dolphin stops. 0 leaves it alone. Up to v0.2-poc this also ran the CPU at 1 GHz, which can freeze the MiSTer |
 | `SCALER` | 1 | Sets MiSTer's screen buffer to 640x480 while the game runs, so the FPGA scaler enlarges the picture for the TV instead of the ARM (showing a picture takes 4 to 5 ms instead of 16). Only works when started from the Scripts menu. 0 leaves the buffer alone |
 | `SOUND` | 1 | 0 turns sound off, which is a little faster |
 | `LIMIT` | 1800 | Seconds before it stops by itself |
@@ -173,7 +175,7 @@ test programs and simulator. Claude also ran the tests and measurements on a rea
 directed the project, supplied and set up the hardware, and tested the results on the TV.
 
 - [Dolphin](https://github.com/dolphin-emu/dolphin), GPL-2.0-or-later.
-- The hybrid ARM plus FPGA approach, the 1 GHz boost and the menu pause follow
+- The hybrid ARM plus FPGA approach, the menu pause and the 1 GHz boost (since removed) follow
   [DreamSTer](https://github.com/skmp/DreamSTer).
 - [MiSTer](https://github.com/MiSTer-devel) and its core template.
 

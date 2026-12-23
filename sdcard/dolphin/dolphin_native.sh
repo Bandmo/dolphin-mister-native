@@ -74,23 +74,18 @@ PID=$!
 "$DIR/padfeed" "$DIR/user/Pipes/mister" $PID >> "$DIR/log.txt" 2>&1 &
 PAD=$!
 # FAST=1 (default): while the game runs, pause MiSTer's own menu program (it uses about half a CPU core even
-# when idle) and run the CPU at 1 GHz instead of 800 MHz. Both go back to normal when Dolphin stops. FAST=0 leaves them alone.
-CF=/sys/devices/system/cpu/cpu0/cpufreq; BOOST=/sys/devices/system/cpu/cpufreq/boost; MENU=""; OLDMAX=""; RESTORE=""
+# when idle). It carries on when Dolphin stops. FAST=0 leaves it alone.
+# This used to run the CPU at 1 GHz too, but switching from 800 MHz to 1 GHz can freeze the whole MiSTer.
+MENU=""; RESTORE=""
 if [ "${FAST:-1}" = 1 ]; then
   MENU=$(pidof MiSTer MiSTer_Zaparoo 2>/dev/null)
-  modprobe socfpga-cpufreq 2>/dev/null
-  if [ -w "$CF/scaling_max_freq" ] && [ -w "$BOOST" ] && grep -q 1000000 "$CF/scaling_boost_frequencies" "$CF/scaling_available_frequencies" 2>/dev/null; then
-    OLDMAX=$(cat "$CF/scaling_max_freq"); OLDBOOST=$(cat "$BOOST")
-    echo 1 > "$BOOST"; echo 1000000 > "$CF/scaling_max_freq"
-  fi
-  # A separate watcher puts everything back once Dolphin has stopped, even if this script is stopped first.
+  # A separate watcher resumes the menu once Dolphin has stopped, even if this script is stopped first.
   ( trap '' INT TERM HUP
     while kill -0 $PID 2>/dev/null; do sleep 1; done
-    [ -n "$MENU" ] && kill -CONT $MENU
-    [ -n "$OLDMAX" ] && { echo "$OLDMAX" > "$CF/scaling_max_freq"; echo "${OLDBOOST:-0}" > "$BOOST"; } ) > /dev/null 2>&1 &
+    [ -n "$MENU" ] && kill -CONT $MENU ) > /dev/null 2>&1 &
   RESTORE=$!
   [ -n "$MENU" ] && kill -STOP $MENU
-  echo "FAST: paused MiSTer menu ($MENU), CPU $(cat "$CF/scaling_max_freq" 2>/dev/null) kHz" >> "$DIR/log.txt"
+  echo "FAST: paused MiSTer menu ($MENU)" >> "$DIR/log.txt"
 fi
 trap 'kill $PID 2>/dev/null' INT TERM HUP
 ( sleep "$LIMIT"; kill $PID 2>/dev/null; sleep 10; kill -9 $PID 2>/dev/null ) &
