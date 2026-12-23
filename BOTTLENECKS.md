@@ -94,6 +94,9 @@ or not. Sources that never made a sound are now left out, which cannot change wh
 | Animal Crossing | 26.1 % | 30.6 % | +17 % |
 | time of the sound thread, Animal Crossing | 29 % of a core | 5 % | |
 
+The final build through the launcher again, one run each with sound: Luigi's Mansion 18.7 -> 27.9 % (last four reports), Animal Crossing
+18.6 -> 29.5 %. It passed the same self-test, pictures and depth copies as above, and 15 minutes of each game with sound on.
+
 ## The FPGA core
 
 | | installed (C) | new |
