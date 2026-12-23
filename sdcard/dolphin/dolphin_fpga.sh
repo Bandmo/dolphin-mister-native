@@ -8,5 +8,6 @@ echo "load_core $DIR/GCDraw.rbf" > /dev/MiSTer_cmd
 sleep 6
 # The normal runner, with the FPGA build of Dolphin.
 sed "s#\"\$DIR/dolphin-mister\"#\"\$DIR/dolphin-fpga\"#" "$DIR/dolphin_native.sh" > /tmp/dolphin_fpga_run.sh
-DOLPHIN_FPGA=1 DUALCORE=1 SCALER=0 sh /tmp/dolphin_fpga_run.sh "$GAME"
+# DOLPHIN_FPGA_COPY=1: the core makes depth copies itself. Only cores from 23 Dec 2026 on can do that; with an older one, leave it out.
+DOLPHIN_FPGA=1 DOLPHIN_FPGA_COPY=1 DUALCORE=1 SCALER=0 sh /tmp/dolphin_fpga_run.sh "$GAME"
 echo "load_core $MENU_CORE" > /dev/MiSTer_cmd

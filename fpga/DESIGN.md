@@ -43,9 +43,21 @@ records, uploads each texture once, and turns EFB-to-picture copies into the cor
 | Animal Crossing, first 90 s | 11% | 26% |
 | Luigi's Mansion, first 90 s | 25% | 52 to 55% |
 
+## Since 23 Dec 2026
+
+37% of the logic, 391 of 553 memory blocks, 98 DSPs; 0.55 ns to spare at 100 MHz. The heaviest recorded scene takes 137 ms in the
+simulator, where it took 219 ms.
+
+- The next triangle is read and set up while the last one is still being drawn, and starts without the pipeline running empty.
+- Tiles load only the rows and the parts (colour, depth) that are needed, and store only the rows that changed.
+- The texture cache has 4096 lines (128 KB).
+- The core turns its depth picture into a texture itself (bit 36 of command word 1). Dolphin uses that with `DOLPHIN_FPGA_COPY=1`.
+
+`fpga/sim/fast` has a faster simulator (Verilator) that replays recorded scenes and compares the result with an earlier core's.
+
 ## Not done
 
-Bilinear filtering, indirect and depth textures, logic operations, fog range adjustment, EFB copies into textures done on the FPGA (they come back to
+Bilinear filtering, indirect and depth textures, logic operations, fog range adjustment, EFB colour copies into textures done on the FPGA (they come back to
 the ARM today), and 2 pixels a clock. None of these would lift the ceiling: the ARM translating the
 PowerPC code is the limit on this board.
 

@@ -152,6 +152,38 @@ index 0000000..d975580
 +  std::atomic<bool> m_run{false};
 +  std::thread m_thread;
 +};
+diff --git a/Source/Core/Common/BlockingLoop.h b/Source/Core/Common/BlockingLoop.h
+index 472a84b..08c6826 100644
+--- a/Source/Core/Common/BlockingLoop.h
++++ b/Source/Core/Common/BlockingLoop.h
+@@ -48,6 +48,15 @@ public:
+     m_new_work_event.Set();
+   }
+ 
++  // The same for a caller that has just done a sequentially consistent read-modify-write on what the payload looks at
++  // (so a plain look is ordered after it).
++  void WakeupAfterFence()
++  {
++    if (m_running_state.load(std::memory_order_relaxed) >= STATE_NEED_EXECUTION)
++      return;
++    Wakeup();
++  }
++
+   // Wait for a complete payload run after the last Wakeup() call.
+   // If stopped, this returns immediately.
+   void Wait()
+diff --git a/Source/Core/Common/Flag.h b/Source/Core/Common/Flag.h
+index d9c750c..bfa5eeb 100644
+--- a/Source/Core/Common/Flag.h
++++ b/Source/Core/Common/Flag.h
+@@ -29,6 +29,7 @@ public:
+   explicit Flag(bool initial_value = false) : m_val(initial_value) {}
+   void Set(bool val = true) { m_val.store(val); }
+   void Clear() { Set(false); }
++  bool IsSetRelaxed() const { return m_val.load(std::memory_order_relaxed); }
+   bool IsSet() const { return m_val.load(); }
+   bool TestAndSet(bool val = true)
+   {
 diff --git a/Source/Core/Core/CMakeLists.txt b/Source/Core/Core/CMakeLists.txt
 index 93102fa..94440dd 100644
 --- a/Source/Core/Core/CMakeLists.txt
@@ -165,6 +197,67 @@ index 93102fa..94440dd 100644
    PowerPC/CachedInterpreter/CachedInterpreter.cpp
    PowerPC/CachedInterpreter/CachedInterpreter.h
    PowerPC/CachedInterpreter/CachedInterpreterBlockCache.cpp
+diff --git a/Source/Core/Core/HW/GPFifo.cpp b/Source/Core/Core/HW/GPFifo.cpp
+index 0de434b..9602d86 100644
+--- a/Source/Core/Core/HW/GPFifo.cpp
++++ b/Source/Core/Core/HW/GPFifo.cpp
+@@ -93,8 +93,11 @@ void GPFifoManager::UpdateGatherPipe()
+   for (processed = 0; pipe_count >= GATHER_PIPE_SIZE; processed += GATHER_PIPE_SIZE)
+   {
+     // copy the GatherPipe
+-    memory.CopyToEmu(processor_interface.m_fifo_cpu_write_pointer, m_gather_pipe + processed,
+-                     GATHER_PIPE_SIZE);
++    const u32 to = processor_interface.m_fifo_cpu_write_pointer;
++    if (to <= 0x01800000 - GATHER_PIPE_SIZE)
++      std::memcpy(memory.GetRAM() + to, m_gather_pipe + processed, GATHER_PIPE_SIZE);
++    else
++      memory.CopyToEmu(to, m_gather_pipe + processed, GATHER_PIPE_SIZE);
+     pipe_count -= GATHER_PIPE_SIZE;
+ 
+     // increase the CPUWritePointer
+@@ -107,7 +110,8 @@ void GPFifoManager::UpdateGatherPipe()
+   }
+ 
+   // move back the spill bytes
+-  memmove(m_gather_pipe, m_gather_pipe + processed, pipe_count);
++  if (pipe_count != 0 && processed != 0)
++    memmove(m_gather_pipe, m_gather_pipe + processed, pipe_count);
+   SetGatherPipeCount(pipe_count);
+ }
+ 
+@@ -187,6 +191,18 @@ void GPFifoManager::FastWrite64(u64 value)
+ 
+ void UpdateGatherPipe(GPFifoManager& gpfifo)
+ {
++  // MiSTer port: nearly always there is one full line for a linked FIFO.
++  static const bool s_fast = !std::getenv("DOLPHIN_NO_FASTBURST");
++  static auto& state = Core::System::GetInstance().GetPPCState();
++  static auto& command_processor = Core::System::GetInstance().GetCommandProcessor();
++  u8* const pipe = state.gather_pipe_base_ptr;
++  const size_t count = state.gather_pipe_ptr - pipe;
++  if (s_fast && count - GATHER_PIPE_SIZE < 8 && command_processor.FastBurst(pipe))
++  {
++    std::memcpy(pipe, pipe + GATHER_PIPE_SIZE, 8);
++    state.gather_pipe_ptr = pipe + count - GATHER_PIPE_SIZE;
++    return;
++  }
+   gpfifo.UpdateGatherPipe();
+ }
+ 
+diff --git a/Source/Core/Core/HW/GPFifo.h b/Source/Core/Core/HW/GPFifo.h
+index 006c8ed..4c252fc 100644
+--- a/Source/Core/Core/HW/GPFifo.h
++++ b/Source/Core/Core/HW/GPFifo.h
+@@ -57,7 +57,8 @@ private:
+   void SetGatherPipeCount(size_t size);
+ 
+   // More room for the fastmodes
+-  alignas(GATHER_PIPE_SIZE) u8 m_gather_pipe[GATHER_PIPE_EXTRA_SIZE]{};
++  // (the translated code checks for a full pipe with one look at the address: aligned to 256 bytes)
++  alignas(256) u8 m_gather_pipe[GATHER_PIPE_EXTRA_SIZE]{};
+ 
+   Core::System& m_system;
+ };
 diff --git a/Source/Core/Core/HW/Memmap.cpp b/Source/Core/Core/HW/Memmap.cpp
 index 054596e..bf660d6 100644
 --- a/Source/Core/Core/HW/Memmap.cpp
@@ -197,10 +290,10 @@ index 36c9a23..0188658 100644
  WiimoteScannerHidapi::~WiimoteScannerHidapi()
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/ArmNative.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/ArmNative.cpp
 new file mode 100644
-index 0000000..bf7fe05
+index 0000000..56f20c6
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/ArmNative.cpp
-@@ -0,0 +1,2840 @@
+@@ -0,0 +1,3076 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +// MiSTer port: see ArmNative.h.
 +//
@@ -237,6 +330,8 @@ index 0000000..bf7fe05
 +#include "Core/System.h"
 +
 +using PowerPC::PowerPCState;
++
++void PairedWithoutMMU(Interpreter& interpreter, UGeckoInstruction inst);  // Interpreter_LoadStorePaired.cpp
 +
 +namespace
 +{
@@ -330,8 +425,11 @@ index 0000000..bf7fe05
 +
 +void GatherPipeSingle(PowerPCState& state, GPFifo::GPFifoManager& fifo, u32 reg)
 +{
-+  fifo.FastWrite32(ConvertToSingle(state.ps[reg].PS0AsU64()));
-+  fifo.CheckGatherPipe();
++  const u32 value = Common::swap32(ConvertToSingle(state.ps[reg].PS0AsU64()));
++  std::memcpy(state.gather_pipe_ptr, &value, 4);
++  state.gather_pipe_ptr += 4;
++  if (state.gather_pipe_ptr - state.gather_pipe_base_ptr >= int(GPFifo::GATHER_PIPE_SIZE))
++    GPFifo::UpdateGatherPipe(fifo);
 +}
 +
 +void Idle(CoreTiming::CoreTimingManager& core_timing)
@@ -543,6 +641,8 @@ index 0000000..bf7fe05
 +int ArmNative::Write(int guest)
 +{
 +  m_known_base[guest] = 0;
++  m_certain &= ~(1u << guest);
++  m_guess[guest] = 0;
 +  for (int i = 0; i < int(m_slots.size()); ++i)
 +  {
 +    if (m_slots[i].guest == guest)
@@ -577,6 +677,7 @@ index 0000000..bf7fe05
 +{
 +  m_slots = {};
 +  m_known_base = {};
++  m_certain = 0;
 +}
 +
 +void ArmNative::CopyLane(u32 to, u32 from)
@@ -612,8 +713,12 @@ index 0000000..bf7fe05
 +void ArmNative::StartBlock(u32 address)
 +{
 +  m_generic_ops.clear();
++  m_marks.clear();
++  m_mark_cold.clear();
++  m_cold_marks.clear();
 +  m_active = false;
 +  m_block_address = address;
++  std::copy_n(m_state.gpr, 32, m_guess.begin());
 +  m_at_block_start = true;
 +  m_perfmon = (m_state.feature_flags & FEATURE_FLAG_PERFMON) != 0;
 +  m_supervisor = !m_state.msr.PR;
@@ -645,6 +750,7 @@ index 0000000..bf7fe05
 +  m_ended = false;
 +  m_code.clear();
 +  m_cold.clear();
++  m_warm.clear();
 +  m_return_distance.clear();
 +  m_links.clear();
 +  m_cr_in_registers = -1;
@@ -678,11 +784,22 @@ index 0000000..bf7fe05
 +    E(0);
 +    PopFrame();
 +  }
++  for (size_t i = 0; i < m_warm.size(); ++i)
++  {
++    const auto [hex, write] = std::move(m_warm[i]);
++    m_marks.emplace_back(u32(Here()), hex);
++    m_mark_cold.push_back(u32(m_cold.size()));
++    write();
++  }
 +  m_cold_start = Here();
 +  for (size_t i = 0; i < m_cold.size(); ++i)
 +  {
 +    // It may add more of them.
 +    const std::function<void()> write = std::move(m_cold[i]);
++    size_t from = 0;
++    while (from < m_mark_cold.size() && m_mark_cold[from] <= i)
++      ++from;
++    m_cold_marks.emplace_back(u32(Here() - m_cold_start), from ? m_marks[from - 1].second : 0);
 +    write();
 +  }
 +  if (!m_return_distance.empty())
@@ -780,7 +897,8 @@ index 0000000..bf7fe05
 +
 +void ArmNative::LinkSite(u32 address, u32 code)
 +{
-+  WriteCode(address, 0xEA000000 | (u32(s32(code - address - 8) >> 2) & 0xffffff));
++  // (on the same condition as the branch that is there when it is not linked)
++  WriteCode(address, (m_sites[address].unlinked & 0xf0000000) | 0x0A000000 | (u32(s32(code - address - 8) >> 2) & 0xffffff));
 +}
 +
 +void ArmNative::AddLinks(u8* code)
@@ -907,8 +1025,18 @@ index 0000000..bf7fe05
 +    return;
 +  }
 +  // Carry on with the next block while there is time left in this slice.
-+  const size_t out_of_time = B(LE);
-+  const size_t branch = B(AL);
++  static const bool s_no_exit = std::getenv("DOLPHIN_EXIT") == nullptr;
++  size_t out_of_time, branch;
++  if (s_no_exit)
++  {
++    out_of_time = B(LE);
++    branch = B(AL);
++  }
++  else
++  {
++    branch = B(GT);
++    out_of_time = B(AL);
++  }
 +  m_links.push_back({branch, target});
 +  m_cold.push_back([this, out_of_time, branch, target] {
 +    PatchHere(out_of_time);
@@ -992,6 +1120,11 @@ index 0000000..bf7fe05
 +    return false;
 +  if (inst.OPCD != 18 && !is_bc && !is_bclr && !is_bcctr)
 +    return !idle && BlockEnd(op, downcount);
++  if (m_active)
++  {
++    m_marks.emplace_back(u32(Here()), inst.hex);
++    m_mark_cold.push_back(u32(m_cold.size()));
++  }
 +
 +  // The analyzer carried on at the target of this jump or call: only the link register is left.
 +  if (op.branchAction == PPCAnalyst::BranchAction::Follow &&
@@ -1100,7 +1233,8 @@ index 0000000..bf7fe05
 +
 +  if (go_on)
 +  {
-+    m_cold.push_back([=, this, slots = m_slots] {
++    static const bool s_no_warm = std::getenv("DOLPHIN_NO_WARM") != nullptr;
++    auto leave = [=, this, slots = m_slots] {
 +      PatchHere(taken);
 +      StoreDirty(slots);
 +      if (is_bclr)
@@ -1114,7 +1248,11 @@ index 0000000..bf7fe05
 +      }
 +      DPImm(BIC, 0, 2, 3);
 +      ExitTail(downcount, false, is_bclr && !inst.LK);
-+    });
++    };
++    if (s_no_warm)
++      m_cold.push_back(std::move(leave));
++    else
++      m_warm.emplace_back(inst.hex, std::move(leave));
 +    for (const size_t from : not_taken)
 +      PatchHere(from);
 +    return true;
@@ -1230,6 +1368,8 @@ index 0000000..bf7fe05
 +void ArmNative::Op(const PPCAnalyst::CodeOp& op)
 +{
 +  Begin();
++  m_marks.emplace_back(u32(Here()), op.inst.hex);
++  m_mark_cold.push_back(u32(m_cold.size()));
 +  m_cr_in_registers = -1;
 +  // For finding faults: parts to leave to the interpreter
 +  static const u32 off = [] {
@@ -1416,10 +1556,15 @@ index 0000000..bf7fe05
 +    if (inst.RA == 0)
 +    {
 +      Mov32(Write(inst.RD), imm);
++      m_guess[inst.RD] = imm;
++      m_certain |= 1u << inst.RD;
 +      return true;
 +    }
++    const u32 sum = m_guess[inst.RA] + imm, certain = m_certain >> inst.RA & 1;
 +    const int a = Read(inst.RA), d = Write(inst.RD);
 +    AddImm(d, a, imm);
++    m_guess[inst.RD] = sum;
++    m_certain |= certain << inst.RD;
 +    return true;
 +  }
 +  case 20:  // rlwimi
@@ -1712,6 +1857,140 @@ index 0000000..bf7fe05
 +  }
 +}
 +
++// Turns a double of the state into single precision bits in r2. Uses r3 and r12. Returns whether numbers that need the
++// interpreter run on into the next piece of cold code.
++bool ArmNative::SingleBits(u32 lane, bool flush)
++{
++  const size_t from = OFF_PS + lane * 8;
++  if (!flush && (m_exact & m_result) >> lane & 1)
++  {
++    Vldr(0, from);
++    E(0xEEB70BC0);           // vcvt.f32.f64 s0, d0
++    E(0xEE100A10 | 2 << 12);  // vmov r2, s0
++    return false;
++  }
++  LdrState(2, from);
++  LdrState(3, from + 4);
++  E(0xE7E00050 | 10 << 16 | 12 << 12 | 20 << 7 | 3);  // exponent
++  DPImm(CMP, 0, 12, 896, true);
++  size_t small = 0;
++  if (!flush)
++    small = B(LE);
++  const size_t back = Here();
++  DP(MOV, 2, 0, R(2, LSR, 29), false, flush ? HI : AL);
++  DP(ORR, 2, 2, R(3, LSL, 3), false, flush ? HI : AL);
++  if (flush)
++  {
++    DP(MOV, 12, 0, R(3, LSR, 30), false, HI);
++    E(HI << 28 | 0x07C00010 | 31 << 16 | 2 << 12 | 30 << 7 | 12);
++    DPImm(AND, 2, 3, 0x80000000, false, 9 /* LS */);
++    return false;
++  }
++  DP(MOV, 12, 0, R(3, LSR, 30));
++  E(0xE7C00010 | 31 << 16 | 2 << 12 | 30 << 7 | 12);
++  // Runs on into the interpreter call, which is the next piece of cold code.
++  m_cold.push_back([this, small, back] {
++    PatchHere(small);
++    DP(ORR, 12, 2, R(3, LSL, 1), true);
++    Patch(B(EQ), back);
++  });
++  return true;
++}
++
++// Loads or stores one or two whole numbers at r1.
++void ArmNative::WholePair(UGeckoInstruction inst, bool store, u32 type, u32 scale)
++{
++  ++m_whole;
++  const bool half = type & 1, is_signed = type >= 6;
++  const u32 size = (half ? 2 : 1) * (inst.W ? 1 : 2);
++  const u32 lane = size == 4 ? 0x0800 : size == 2 ? 0x0400 : 0;
++  const u32 fraction = (64 - scale) << 16;
++  if (store)
++  {
++    Vldr(0, Ps0(inst.RS));
++    if (!inst.W)
++      Vldr(1, Ps1(inst.RS));
++    E(0xEEB70BC0);  // vcvt.f32.f64 s0, d0
++    if (!inst.W)
++      E(0xEEF70BC1);                                    // vcvt.f32.f64 s1, d1
++    E(scale ? 0xF2800F10 | fraction : 0xF3BB0700);      // vcvt.s32.f32 d0, d0, #scale (never out of range, NaN is 0)
++    E(half && !is_signed ? 0xF3B60240 : 0xF3B60280);    // vqmov(u)n.s32 d0, q0
++    if (half)
++      E(0xF3B00100);                                    // vrev16.8 d0, d0
++    else
++      E(is_signed ? 0xF3B20280 : 0xF3B20240);           // vqmov(u)n.s16 d0, q0
++    E(0xF481000F | lane);                               // vst1.size {d0[0]}, [r1]
++    return;
++  }
++  E(0xF4A1000F | lane);                                 // vld1.size {d0[0]}, [r1]
++  if (half)
++    E(0xF3B00100);                                      // vrev16.8 d0, d0
++  else
++    E(is_signed ? 0xF2880A10 : 0xF3880A10);             // vmovl.x8 q0, d0
++  E(is_signed ? 0xF2900A10 : 0xF3900A10);               // vmovl.x16 q0, d0
++  E(scale ? 0xF2800E10 | fraction : 0xF3BB0600);        // vcvt.f32.s32 d0, d0, #scale
++  E(0xEEB72AC0);                                        // vcvt.f64.f32 d2, s0
++  E(inst.W ? 0xEEB73B00 : 0xEEB73AE0);                  // vmov.f64 d3, #1.0 or vcvt.f64.f32 d3, s1
++  Vstr(2, Ps0(inst.RD));
++  Vstr(3, Ps1(inst.RD));
++  SetLanes(inst.RD, true, false);
++}
++
++constexpr u32 PIPE_ADDRESS = 0xCC008000;
++
++// A store that goes to the graphics processor's pipe. If it ever goes somewhere else, the block is translated again.
++void ArmNative::PipeStore(const PPCAnalyst::CodeOp& op, u32 size, bool is_single, int ra, int data, u32 disp)
++{
++  if (!(m_certain >> op.inst.RA & 1))
++  {
++    const u32 want = PIPE_ADDRESS - disp;
++    if (u32 encoded; EncodeImm(want ^ 0xCC000000, &encoded))
++    {
++      DPImm(EOR, 1, ra, 0xCC000000);
++      DP(CMP, 0, 1, encoded, true);
++    }
++    else
++    {
++      Mov32(1, want);
++      DP(CMP, 0, ra, R(1), true);
++    }
++    Assume(B(NE), op);
++    m_guess[op.inst.RA] = want;
++    m_certain |= 1u << op.inst.RA;
++  }
++  ++m_pipe_stores;
++  bool rare = false;
++  if (is_single)
++  {
++    rare = SingleBits(op.inst.FS * 2, false);
++    data = 2;
++  }
++  if (size == 4)
++    E(0xE6BF0F30 | 2 << 12 | data);  // rev r2, data
++  else if (size == 2)
++    E(0xE6BF0FB0 | 2 << 12 | data);  // rev16 r2, data
++  LdrState(1, OFF_GATHER);
++  E(size == 4 ? 0xE4812004 : size == 2 ? 0xE0C120B2 : 0xE4C10001 | data << 12);  // store at r1, move on
++  StrState(1, OFF_GATHER);
++  DPImm(TST, 0, 1, 0x100 - GPFifo::GATHER_PIPE_SIZE, true);  // (the pipe is aligned to 256 bytes)
++  const size_t full = B(NE);
++  const size_t back = Here();
++  m_cold.push_back([this, rare, full, back, reg = op.inst.FS] {
++    if (rare)
++    {
++      DP(MOV, 0, 0, R(4));
++      Mov32(1, reinterpret_cast<uintptr_t>(&m_system.GetGPFifo()));
++      Mov32(2, reg);
++      Call(reinterpret_cast<const void*>(&GatherPipeSingle));
++      Jump(back);
++    }
++    PatchHere(full);
++    Mov32(0, reinterpret_cast<uintptr_t>(&m_system.GetGPFifo()));
++    Call(reinterpret_cast<const void*>(&GPFifo::UpdateGatherPipe));
++    Jump(back);
++  });
++}
++
 +bool ArmNative::LoadStore(const PPCAnalyst::CodeOp& op)
 +{
 +  if (!m_fast_memory)
@@ -1772,6 +2051,14 @@ index 0000000..bf7fe05
 +  // Pointers hardly ever point to something else than RAM, so look at each only once.
 +  const bool assume = !m_no_assumptions.contains(op.address);
 +  const bool known = assume && !indexed && ra >= 0;
++  static const bool s_no_pipe = std::getenv("DOLPHIN_NO_PIPE") != nullptr;
++  if (known && store && !update && (gpr_data || kind == Single) && !s_no_pipe && m_guess[inst.RA] + disp == PIPE_ADDRESS &&
++      (reinterpret_cast<uintptr_t>(m_state.gather_pipe_base_ptr) & 0xff) == 0)
++  {
++    PipeStore(op, kind == Byte ? 1 : kind == Half || kind == HalfSigned ? 2 : 4, kind == Single, ra,
++              gpr_data ? Read(inst.RS) : -1, disp);
++    return true;
++  }
 +  if (const u8 needed = s32(disp) < 0 ? 2 : 1; known && m_known_base[inst.RA] < needed)
 +  {
 +    DPImm(EOR, 1, ra, 0x80000000);
@@ -1782,6 +2069,40 @@ index 0000000..bf7fe05
 +    m_known_base[inst.RA] = needed;
 +  }
 +  std::vector<size_t> slow;
++  static const bool s_no_whole = std::getenv("DOLPHIN_NO_WHOLE") != nullptr;
++  if (kind == Pair && known && !s_no_whole)
++  {
++    // Whole numbers: the format is nearly always the one from the time of translation. (bits 16 to 31 of m_known_gqr: checked)
++    const u32 shift = store ? 0 : 16;
++    const u32 format = m_state.spr[SPR_GQR0 + inst.I] >> shift & 0x3f07;
++    const u32 type = format & 7, scale = format >> 8, bit = 0x10000u << (inst.I + (store ? 8 : 0));
++    if (type >= 4 && scale < 32)
++    {
++      if (!(m_known_gqr & bit))
++      {
++        LdrState(3, Spr(SPR_GQR0 + inst.I));
++        Mov32(2, 0x3f07);
++        DP(AND, 3, 2, shift ? R(3, LSR, 16) : R(3));
++        if (u32 encoded; EncodeImm(format, &encoded))
++        {
++          DP(CMP, 0, 3, encoded, true);
++        }
++        else
++        {
++          Mov32(2, format);
++          DP(CMP, 0, 3, R(2), true);
++        }
++        Assume(B(NE), op);
++        m_known_gqr |= bit;
++      }
++      AddImm(1, ra, disp);
++      DP(ADD, 1, 1, R(11));
++      WholePair(inst, store, type, scale);
++      if (update)
++        AddImm(Write(inst.RA), ra, disp);
++      return true;
++    }
++  }
 +  if (kind == Pair)
 +  {
 +    const u32 bit = 1u << (inst.I + (store ? 8 : 0));
@@ -1841,6 +2162,7 @@ index 0000000..bf7fe05
 +    for (u32 i = inst.RD; i < 32 && !store; ++i)
 +    {
 +      m_known_base[i] = 0;
++      m_certain &= ~(1u << i);
 +      for (Slot& slot : m_slots)
 +      {
 +        if (slot.guest == int(i))
@@ -1901,42 +2223,7 @@ index 0000000..bf7fe05
 +    E(0xEE000A10 | dd << 16 | bits << 12);                    // vmov s(2n), bits
 +    E(0xEEB70AC0 | dd << 12 | dd);                            // vcvt.f64.f32 d, s(2n)
 +  };
-+  // Turns the double at offset into single precision bits in r2. Uses r3 and r12.
-+  const auto to_single = [&](u32 lane, bool flush) {
-+    const size_t from = OFF_PS + lane * 8;
-+    if (!flush && (m_exact & m_result) >> lane & 1)
-+    {
-+      Vldr(0, from);
-+      E(0xEEB70BC0);           // vcvt.f32.f64 s0, d0
-+      E(0xEE100A10 | 2 << 12);  // vmov r2, s0
-+      return;
-+    }
-+    LdrState(2, from);
-+    LdrState(3, from + 4);
-+    E(0xE7E00050 | 10 << 16 | 12 << 12 | 20 << 7 | 3);  // exponent
-+    DPImm(CMP, 0, 12, 896, true);
-+    size_t small = 0;
-+    if (!flush)
-+      small = B(LE);
-+    const size_t back = Here();
-+    DP(MOV, 2, 0, R(2, LSR, 29), false, flush ? HI : AL);
-+    DP(ORR, 2, 2, R(3, LSL, 3), false, flush ? HI : AL);
-+    if (flush)
-+    {
-+      DP(MOV, 12, 0, R(3, LSR, 30), false, HI);
-+      E(HI << 28 | 0x07C00010 | 31 << 16 | 2 << 12 | 30 << 7 | 12);
-+      DPImm(AND, 2, 3, 0x80000000, false, 9 /* LS */);
-+      return;
-+    }
-+    DP(MOV, 12, 0, R(3, LSR, 30));
-+    E(0xE7C00010 | 31 << 16 | 2 << 12 | 30 << 7 | 12);
-+    // Runs on into the interpreter call, which is the next piece of cold code.
-+    m_cold.push_back([this, small, back] {
-+      PatchHere(small);
-+      DP(ORR, 12, 2, R(3, LSL, 1), true);
-+      Patch(B(EQ), back);
-+    });
-+  };
++  const auto to_single = [&](u32 lane, bool flush) { SingleBits(lane, flush); };
 +
 +  switch (kind)
 +  {
@@ -2119,7 +2406,10 @@ index 0000000..bf7fe05
 +    StoreDirty(before);
 +    Mov32(0, reinterpret_cast<uintptr_t>(&m_interpreter));
 +    Mov32(1, op.inst.hex);
-+    Call(reinterpret_cast<const void*>(Interpreter::GetInterpreterOp(op.inst)));
++    if (op.inst.OPCD == 56 || op.inst.OPCD == 57 || op.inst.OPCD == 60 || op.inst.OPCD == 61)
++      Call(reinterpret_cast<const void*>(&PairedWithoutMMU));
++    else
++      Call(reinterpret_cast<const void*>(Interpreter::GetInterpreterOp(op.inst)));
 +    if (gpr_data && !store)
 +      LdrState(data, Gpr(op.inst.RD));
 +    if (update)
@@ -2757,6 +3047,8 @@ index 0000000..bf7fe05
 +  {
 +    u32 gpr[32];
 +    PowerPC::PairedSingle ps[32];
++    std::array<u8, 64> pipe;
++    u32 pipe_count;
 +    u32 cr[8];
 +    u32 ca, so_ov, lr, ctr, sprg0, fprf, pc, npc, exceptions;
 +    s32 downcount;
@@ -2767,6 +3059,9 @@ index 0000000..bf7fe05
 +    std::memcpy(s.ps, m_state.ps, sizeof(s.ps));
 +    for (u32 i = 0; i < 8; ++i)
 +      s.cr[i] = m_state.cr.GetField(i);
++    s.pipe = {};
++    s.pipe_count = u32(m_state.gather_pipe_ptr - m_state.gather_pipe_base_ptr);
++    std::memcpy(s.pipe.data(), m_state.gather_pipe_base_ptr, std::min<u32>(s.pipe_count, 64));
 +    s.ca = m_state.xer_ca;
 +    s.so_ov = m_state.xer_so_ov;
 +    s.lr = LR(m_state);
@@ -2825,6 +3120,9 @@ index 0000000..bf7fe05
 +    std::vector<PPCAnalyst::CodeOp> ops;
 +    std::vector<u32> which;
 +    std::vector<bool> middle(length);
++    // Some programs write to the graphics pipe through one of the pointers, and use the others for the rest.
++    const u32 pipe = pick(4) == 0 ? 20 + pick(4) : 0;
++    const u32 pipe_disp = pick(2) ? 0x8000 : 0;
 +    for (u32 i = 1; i < length; ++i)
 +      middle[i] = pick(3) == 0;
 +    for (u32 i = 0; i < length; ++i)
@@ -2841,9 +3139,23 @@ index 0000000..bf7fe05
 +        which.push_back(0);
 +        continue;
 +      }
-+      const u32 f = length == 1 ? program % forms.size() : pick(forms.size());
 +      PPCAnalyst::CodeOp o{};
++      u32 f = length == 1 ? program % forms.size() : pick(forms.size());
++      while (pipe && length > 1 && pick(2) && !(forms[f].base >> 26 >= 36 && forms[f].base >> 26 <= 52))
++        f = pick(forms.size());
 +      o.inst.hex = make(forms[f]);
++      if (const char kind = forms[f].kind; pipe && (kind == 'm' || kind == 'M' || kind == 'a' || kind == 'q' || kind == 'n'))
++      {
++        const u32 opcode = o.inst.hex >> 26;
++        if (opcode == 36 || opcode == 38 || opcode == 44 || opcode == 52)
++          o.inst.hex = (o.inst.hex & 0xffe00000) | pipe << 16 | pipe_disp;
++        else if ((o.inst.hex >> 16 & 31) == pipe)
++          o.inst.hex ^= 1 << 16;
++      }
++      if (pipe && i == 0 && length > 1 && pick(3) == 0)
++        o.inst.hex = 15 << 26 | pipe << 21 | (pipe_disp ? 0xCC01 : 0xCC00);  // lis
++      if (pipe && i == 1 && !pipe_disp && ops[0].inst.OPCD == 15 && ops[0].inst.RD == pipe)
++        o.inst.hex = 14 << 26 | pipe << 21 | pipe << 16 | 0x8000;
 +      o.address = 0x80003000 + i * 4;
 +      o.opinfo = PPCTables::GetOpInfo(o.inst, o.address);
 +      o.wantsFPRF = true;
@@ -2911,6 +3223,17 @@ index 0000000..bf7fe05
 +      const u32 base = pick(8) == 0 ? 0xC0000000 : 0x80000000;
 +      m_state.gpr[i] = base + SCRATCH + 0x800 + pick(0x200) * 4;
 +    }
++    for (u32 i = 2; i < 4; ++i)
++    {
++      const auto half = [&] { return 4 + pick(4) + (pick(4) ? pick(16) : pick(64)) * 256; };
++      const u32 load = half();
++      m_state.spr[SPR_GQR0 + i] = load << 16 | half();
++    }
++    if (pipe)
++      m_state.gpr[pipe] = pipe_disp ? 0xCC010000 : 0xCC008000;
++    m_state.gather_pipe_ptr = m_state.gather_pipe_base_ptr + pick(8);
++    std::memset(m_state.gather_pipe_base_ptr, 0x55, 64);
++    const u32 pipe_start = u32(m_state.gather_pipe_ptr - m_state.gather_pipe_base_ptr);
 +    m_state.gpr[24] = pick(64) * 4;
 +    for (u32 i = 0; i < SCRATCH_SIZE; i += 4)
 +    {
@@ -2954,6 +3277,8 @@ index 0000000..bf7fe05
 +  again:
 +    m_assumption_failed = false;
 +    put(before, cr, fpscr);
++    m_state.gather_pipe_ptr = m_state.gather_pipe_base_ptr + pipe_start;
++    std::memset(m_state.gather_pipe_base_ptr, 0x55, 64);
 +    StartBlock(0x80003000);
 +    for (u32 i = 0; i < length; ++i)
 +    {
@@ -2993,6 +3318,8 @@ index 0000000..bf7fe05
 +        return "exceptions";
 +      if (expected.downcount != actual.downcount)
 +        return "downcount";
++      if (expected.pipe_count != actual.pipe_count || expected.pipe != actual.pipe)
++        return "pipe";
 +      if (expected.memory != actual.memory)
 +        return "memory";
 +      return nullptr;
@@ -3035,6 +3362,8 @@ index 0000000..bf7fe05
 +  }
 +  std::fprintf(stderr, "JITTEST %u programs, %u differ\n", PROGRAMS, failures);
 +
++  std::fprintf(stderr, "JITTEST %u writes to the graphics pipe, %u pairs of whole numbers translated\n", m_pipe_stores, m_whole);
++  m_state.gather_pipe_ptr = m_state.gather_pipe_base_ptr;
 +  Common::FreeMemoryPages(code, 256 * 1024);
 +  put(original, original_cr, original_fpscr);
 +  m_state.msr.Hex = original_msr;
@@ -3043,10 +3372,10 @@ index 0000000..bf7fe05
 +}
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/ArmNative.h b/Source/Core/Core/PowerPC/CachedInterpreter/ArmNative.h
 new file mode 100644
-index 0000000..db0d821
+index 0000000..aabfbd0
 --- /dev/null
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/ArmNative.h
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,245 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +// MiSTer port: translates runs of PowerPC instructions to 32-bit ARM code (ARMv7-A, VFPv3).
 +//
@@ -3125,6 +3454,9 @@ index 0000000..db0d821
 +
 +  void SelfTest();
 +  std::vector<u32> m_generic_ops;  // for DOLPHIN_JIT_MAP
++  std::vector<u32> m_mark_cold;                      // pieces of cold code before each of them
++  std::vector<std::pair<u32, u32>> m_cold_marks;     // the same for the cold code
++  std::vector<std::pair<u32, u32>> m_marks;  // for DOLPHIN_JIT_DUMP=all: first word of each instruction
 +  u8* m_far_begin = nullptr;
 +  u8* m_far_end = nullptr;
 +  u8* m_far_ptr = nullptr;
@@ -3221,6 +3553,7 @@ index 0000000..db0d821
 +
 +  std::vector<u32> m_code;
 +  std::vector<std::function<void()>> m_cold;
++  std::vector<std::pair<u32, std::function<void()>>> m_warm;  // taken branches: these stay near
 +  std::vector<size_t> m_return_distance;
 +  Slots m_slots;
 +  u32 m_clock = 0;
@@ -3229,7 +3562,7 @@ index 0000000..db0d821
 +    u32 address = 1;  // never a valid one
 +    u32 code = 0;
 +  };
-+  static constexpr u32 ENTRY_POINT_BITS = 15;
++  static constexpr u32 ENTRY_POINT_BITS = 17;
 +  alignas(8) std::array<EntryPoint, 1 << ENTRY_POINT_BITS> m_entry_points{};
 +  std::unordered_map<u32, u32> m_all_entry_points;
 +  struct Link
@@ -3246,7 +3579,7 @@ index 0000000..db0d821
 +  std::map<u32, Site> m_sites;  // by the address of the branch
 +  std::unordered_map<u32, std::vector<u32>> m_incoming;
 +  static void WriteCode(u32 address, u32 word);
-+  static void LinkSite(u32 address, u32 code);
++  void LinkSite(u32 address, u32 code);
 +  bool m_may_chain = false;
 +  bool m_whole_block = false;
 +  size_t m_entry_offset = 0;
@@ -3266,6 +3599,14 @@ index 0000000..db0d821
 +  std::unordered_set<u32> m_no_assumptions;
 +  bool m_assumption_failed = false;
 +  std::array<u8, 32> m_known_base{};  // points to RAM: 1 for positive offsets, 2 for any
++  // What each register probably holds, from the time of translation, and which of these are certain
++  std::array<u32, 32> m_guess{};
++  u32 m_certain = 0;
++  u32 m_pipe_stores = 0;
++  void WholePair(UGeckoInstruction inst, bool store, u32 type, u32 scale);
++  bool SingleBits(u32 lane, bool flush);
++  void PipeStore(const PPCAnalyst::CodeOp& op, u32 size, bool is_single, int ra, int data, u32 disp);
++  u32 m_whole = 0;
 +  u32 m_known_gqr = 0;                // means floats for loads (bits 0-7) or stores (8-15)
 +  // By register * 2 + slot: holds a number with few enough digits to be exact as a float, and one
 +  // that is also the result of arithmetic, so not a signalling NaN
@@ -3281,7 +3622,7 @@ index 0000000..db0d821
 +  int m_cr_in_registers = -1;  // this CR field is in r2 (low) and r3 (high)
 +};
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
-index 5717ba1..ffedc1f 100644
+index 5717ba1..87cd1ee 100644
 --- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
 @@ -3,6 +3,13 @@
@@ -3436,7 +3777,7 @@ index 5717ba1..ffedc1f 100644
      b->normalEntry = b->near_begin = GetWritableCodePtr();
  
      if (DoJit(em_address, b, nextPC))
-@@ -323,6 +395,38 @@ void CachedInterpreter::Jit(u32 em_address, bool clear_cache_and_retry_on_failur
+@@ -323,6 +395,54 @@ void CachedInterpreter::Jit(u32 em_address, bool clear_cache_and_retry_on_failur
          m_free_ranges.erase(b->near_begin, b->near_end);
  
        m_block_cache.FinalizeBlock(*b, jo.enableBlocklink, code_block, m_code_buffer);
@@ -3459,6 +3800,22 @@ index 5717ba1..ffedc1f 100644
 +          const char* list = std::getenv("DOLPHIN_JIT_DUMP");
 +          return list ? std::string(list) : std::string();
 +        }();
++        if (dump == "all" && m_native_block)
++        {
++          std::fprintf(map, "MARK %08x", em_address);
++          for (const auto& [word, hex] : m_native->m_marks)
++            std::fprintf(map, " %x:%08x", word, hex);
++          std::fprintf(map, "\nHOST %08x", em_address);
++          for (const u8* w = b->near_begin; w < b->near_end; w += 4)
++            std::fprintf(map, " %08x", *reinterpret_cast<const u32*>(w));
++          std::fprintf(map, "\nCOLD %08x %08x %x", em_address, m_native->m_far_address, unsigned(m_native->m_split ? m_native->m_far_words.size() : 0));
++          for (const auto& [word, hex] : m_native->m_cold_marks)
++            std::fprintf(map, " %x:%08x", word, hex);
++          std::fprintf(map, "\nHCOLD %08x", em_address);
++          for (size_t w = 0; m_native->m_split && w < m_native->m_far_words.size(); ++w)
++            std::fprintf(map, " %08x", m_native->m_far_words[w]);
++          std::fputc('\n', map);
++        }
 +        if (!dump.empty() && dump.find(fmt::format("{:08x}", em_address)) != std::string::npos)
 +        {
 +          std::fprintf(map, "GUEST %08x", em_address);
@@ -3475,7 +3832,7 @@ index 5717ba1..ffedc1f 100644
  
  #ifdef JIT_LOG_GENERATED_CODE
        LogGeneratedCode();
-@@ -363,6 +467,17 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+@@ -363,6 +483,17 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
    if (IsProfilingEnabled())
      Write(StartProfiledBlock, {js.curBlock->profile_data.get()});
  
@@ -3493,7 +3850,7 @@ index 5717ba1..ffedc1f 100644
    for (u32 i = 0; i < code_block.m_num_instructions; i++)
    {
      PPCAnalyst::CodeOp& op = m_code_buffer[i];
-@@ -379,6 +494,34 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+@@ -379,6 +510,34 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
      if (HandleFunctionHooking(js.compilerPC))
        break;
  
@@ -3528,7 +3885,7 @@ index 5717ba1..ffedc1f 100644
      if (!op.skip)
      {
        if (IsDebuggingEnabled() && !cpu.IsStepping() &&
-@@ -418,8 +561,20 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+@@ -418,8 +577,20 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
          WriteEndBlock();
      }
    }
@@ -3549,7 +3906,7 @@ index 5717ba1..ffedc1f 100644
      Write(WriteBrokenBlockNPC, {nextPC});
      WriteEndBlock();
    }
-@@ -457,6 +612,10 @@ std::size_t CachedInterpreter::DisassembleFarCode(const JitBlock& block, std::os
+@@ -457,6 +628,10 @@ std::size_t CachedInterpreter::DisassembleFarCode(const JitBlock& block, std::os
  
  void CachedInterpreter::ClearCache()
  {
@@ -3728,6 +4085,97 @@ index 641a233..843bf5d 100644
  
    ppc_state.cr.SetField(inst.CRFD, compare_value);
  }
+diff --git a/Source/Core/Core/PowerPC/Interpreter/Interpreter_LoadStorePaired.cpp b/Source/Core/Core/PowerPC/Interpreter/Interpreter_LoadStorePaired.cpp
+index df195de..9544245 100644
+--- a/Source/Core/Core/PowerPC/Interpreter/Interpreter_LoadStorePaired.cpp
++++ b/Source/Core/Core/PowerPC/Interpreter/Interpreter_LoadStorePaired.cpp
+@@ -16,6 +16,8 @@
+ #include "Core/PowerPC/MMU.h"
+ #include "Core/PowerPC/PowerPC.h"
+ #include "Core/System.h"
++#include "Core/HW/Memmap.h"
++#include "Common/Swap.h"
+ 
+ // dequantize table
+ const float m_dequantizeTable[] = {
+@@ -387,3 +389,77 @@ void Interpreter::psq_stux(Interpreter& interpreter, UGeckoInstruction inst)
+ 
+   ppc_state.gpr[inst.RA] = EA;
+ }
++
++// MiSTer port: psq_l, psq_lu, psq_st and psq_stu of whole numbers in main memory, for translated code that has
++// checked that memory needs no emulation. Anything else goes to the functions above.
++template <typename T>
++static void LoadWhole(PowerPC::PairedSingle& to, const u8* p, bool one, float scale)
++{
++  using U = std::make_unsigned_t<T>;
++  const auto get = [&](size_t i) {
++    U v;
++    std::memcpy(&v, p + i * sizeof(U), sizeof(U));
++    if constexpr (sizeof(U) == 2)
++      v = Common::swap16(v);
++    return double(float(T(v)) * scale);
++  };
++  const double first = get(0);
++  to.SetBoth(first, one ? 1.0 : get(1));
++}
++
++template <typename T>
++static void StoreWhole(const PowerPC::PairedSingle& from, u8* p, bool one, u32 scale)
++{
++  using U = std::make_unsigned_t<T>;
++  U v[2] = {U(ScaleAndClamp<T>(from.PS0AsDouble(), scale)), 0};
++  if (!one)
++    v[1] = U(ScaleAndClamp<T>(from.PS1AsDouble(), scale));
++  if constexpr (sizeof(U) == 2)
++  {
++    v[0] = Common::swap16(v[0]);
++    v[1] = Common::swap16(v[1]);
++  }
++  std::memcpy(p, v, one ? sizeof(U) : 2 * sizeof(U));
++}
++
++void PairedWithoutMMU(Interpreter& interpreter, UGeckoInstruction inst)
++{
++  static PowerPC::PowerPCState& state = Core::System::GetInstance().GetPPCState();
++  static u8* const ram = Core::System::GetInstance().GetMemory().GetRAM();
++  const u32 ea = (inst.RA ? state.gpr[inst.RA] : 0) + u32(inst.SIMM_12);
++  const u32 offset = ea ^ 0x80000000;
++  const bool store = inst.OPCD >= 60, one = inst.W != 0;
++  const UGQR gqr(state.spr[SPR_GQR0 + inst.I]);
++  const EQuantizeType type = store ? EQuantizeType(gqr.st_type) : EQuantizeType(gqr.ld_type);
++  if (offset >= 0x01800000 - 8 || type < QUANTIZE_U8)
++  {
++    Interpreter::GetInterpreterOp(inst)(interpreter, inst);
++    return;
++  }
++  u8* const p = ram + offset;
++  auto& pair = state.ps[inst.RD];
++  if (store)
++  {
++    const u32 scale = gqr.st_scale;
++    switch (type)
++    {
++    case QUANTIZE_U8: StoreWhole<u8>(pair, p, one, scale); break;
++    case QUANTIZE_U16: StoreWhole<u16>(pair, p, one, scale); break;
++    case QUANTIZE_S8: StoreWhole<s8>(pair, p, one, scale); break;
++    default: StoreWhole<s16>(pair, p, one, scale); break;
++    }
++  }
++  else
++  {
++    const float scale = m_dequantizeTable[gqr.ld_scale];
++    switch (type)
++    {
++    case QUANTIZE_U8: LoadWhole<u8>(pair, p, one, scale); break;
++    case QUANTIZE_U16: LoadWhole<u16>(pair, p, one, scale); break;
++    case QUANTIZE_S8: LoadWhole<s8>(pair, p, one, scale); break;
++    default: LoadWhole<s16>(pair, p, one, scale); break;
++    }
++  }
++  if (inst.OPCD & 1)
++    state.gpr[inst.RA] = ea;
++}
 diff --git a/Source/Core/Core/PowerPC/JitInterface.cpp b/Source/Core/Core/PowerPC/JitInterface.cpp
 index 2054441..63d75c0 100644
 --- a/Source/Core/Core/PowerPC/JitInterface.cpp
@@ -3859,10 +4307,33 @@ index 0000000..bf5fc41
 +}();
 +}  // namespace
 diff --git a/Source/Core/VideoBackends/Software/Clipper.cpp b/Source/Core/VideoBackends/Software/Clipper.cpp
-index 395c6e3..42476e1 100644
+index 395c6e3..296aa73 100644
 --- a/Source/Core/VideoBackends/Software/Clipper.cpp
 +++ b/Source/Core/VideoBackends/Software/Clipper.cpp
-@@ -285,47 +285,9 @@ static void ClipLine(int* indices)
+@@ -45,6 +45,10 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ #include "VideoCommon/Statistics.h"
+ #include "VideoCommon/XFMemory.h"
+ 
++// The thread that draws may be behind the one that reads the commands, so it has its own copy of the state.
++#define bpmem (*Rasterizer::g_bp)
++#define xfmem (*Rasterizer::g_xf)
++
+ namespace Clipper
+ {
+ enum
+@@ -53,8 +57,9 @@ enum
+   NUM_INDICES = NUM_CLIPPED_VERTICES + 3
+ };
+ 
+-static OutputVertexData ClippedVertices[NUM_CLIPPED_VERTICES];
+-static OutputVertexData* Vertices[NUM_INDICES];
++// (each thread that draws triangles has its own, and calls Init)
++static thread_local OutputVertexData ClippedVertices[NUM_CLIPPED_VERTICES];
++static thread_local OutputVertexData* Vertices[NUM_INDICES];
+ 
+ void Init()
+ {
+@@ -285,47 +290,9 @@ static void ClipLine(int* indices)
    }
  }
  
@@ -3912,7 +4383,7 @@ index 395c6e3..42476e1 100644
    int indices[NUM_INDICES] = {0,         1,         2,         SKIP_FLAG, SKIP_FLAG, SKIP_FLAG,
                                SKIP_FLAG, SKIP_FLAG, SKIP_FLAG, SKIP_FLAG, SKIP_FLAG, SKIP_FLAG,
                                SKIP_FLAG, SKIP_FLAG, SKIP_FLAG, SKIP_FLAG, SKIP_FLAG, SKIP_FLAG,
-@@ -369,9 +331,12 @@ void ProcessTriangle(OutputVertexData* v0, OutputVertexData* v1, OutputVertexDat
+@@ -369,9 +336,12 @@ void ProcessTriangle(OutputVertexData* v0, OutputVertexData* v1, OutputVertexDat
      ASSERT(i < NUM_INDICES);
      if (indices[i] != SKIP_FLAG)
      {
@@ -3928,7 +4399,7 @@ index 395c6e3..42476e1 100644
  
        Rasterizer::DrawTriangleFrontFace(Vertices[indices[i]], Vertices[indices[i + 1]],
                                          Vertices[indices[i + 2]]);
-@@ -379,6 +344,68 @@ void ProcessTriangle(OutputVertexData* v0, OutputVertexData* v1, OutputVertexDat
+@@ -379,6 +349,68 @@ void ProcessTriangle(OutputVertexData* v0, OutputVertexData* v1, OutputVertexDat
    }
  }
  
@@ -4163,10 +4634,10 @@ index a4e9d43..acb0add 100644
  }
 diff --git a/Source/Core/VideoBackends/Software/FastFpga.inl b/Source/Core/VideoBackends/Software/FastFpga.inl
 new file mode 100644
-index 0000000..737b87b
+index 0000000..f53838f
 --- /dev/null
 +++ b/Source/Core/VideoBackends/Software/FastFpga.inl
-@@ -0,0 +1,756 @@
+@@ -0,0 +1,1458 @@
 +// Drawing on the MiSTer's FPGA (the GCDraw core). Set DOLPHIN_FPGA=1 with the core loaded.
 +// Every triangle and EFB clear goes to the FPGA as a record in a draw list; the EFB lives in
 +// shared memory and comes back to the ARM only when Dolphin needs to read it.
@@ -4185,6 +4656,14 @@ index 0000000..737b87b
 +constexpr u32 CTRL_PHYS = 0x30000000;
 +constexpr u32 DEPTH_OFF = 0x100000;  // in the /dev/mem area
 +constexpr u32 MEM_SIZE = 0x400000;
++// A big store for textures that stay the same. The ARM writes it slowly, so textures that change (pictures the game
++// takes of the screen, mostly) go after the lists in the framebuffer area instead.
++constexpr u32 STORE_PHYS = 0x31000000;
++constexpr u32 STORE_SIZE = 0x03c00000;
++// After it: copies of the depth buffer that the core makes itself, as textures
++constexpr u32 NUM_COPIES = 3;
++constexpr u32 COPY_SIZE = EFB_WIDTH * EFB_HEIGHT * 4;
++constexpr u32 COPY_MAP_SIZE = 0x00400000;
 +constexpr u32 LIST_OFF = 0x140000;   // in the framebuffer area: picture 0..0x12c000 first
 +constexpr u32 LIST_TRIS = 512;
 +constexpr u32 NUM_LISTS = 4;
@@ -4207,16 +4686,55 @@ index 0000000..737b87b
 +static volatile u64* s_ctrl;
 +static u8* s_mem;    // /dev/mem area
 +static u8* s_fb;     // framebuffer area
++static u8* s_store = nullptr;
++static u32 s_store_top = 0;
++static u64 s_store_bytes = 0;
 +static u32 s_fb_phys, s_fb_size;
 +static u32 s_list = 0, s_count = 0;
++static Record* s_list_base = nullptr;  // where the list being made is
 +static u32 s_seq = 0;
-+static bool s_busy = false;
++// Commands (a draw list, or a picture copy) wait here until the core has finished the ones before. Each holds the
++// control words it needs. Whatever runs on the graphics thread calls Pump now and then to start the next one.
++struct Command
++{
++  u64 w[11];
++  bool list;
++  u32 copy;            // number of the copy this makes, or 0
++  const Record* from;  // a list that still has to be copied into shared memory, or nullptr
++};
++constexpr u32 QUEUE = 256;
++static Command s_queue[QUEUE];
++static u32 s_q_head = 0, s_q_tail = 0;  // waiting: from head up to tail
++static u32 s_lists_out = 0;             // lists the core has not finished, waiting ones included
++static bool s_running = false, s_running_list = false, s_running_pic = false;
++// Shared memory has room for NUM_LISTS lists only, a big picture needs a hundred. When it is full, lists are made in
++// ordinary memory and Pump copies them over, in order, as the core gets through the ones before.
++constexpr u32 NUM_RAM_LISTS = 128;
++static std::vector<Record> s_ram;
++static u32 s_ram_next = 0, s_ram_used = 0;        // the one being made included
++static u32 s_shared_next = 0, s_shared_used = 0;  // the same for the shared memory
++static u32 s_q_place = 0;                         // first command that may still have to be copied
++static u32 s_pics_out = 0;                        // pictures the core has not finished
++// Core idle with nothing queued, and the times that began: is it starved, or only started late?
++static std::chrono::steady_clock::time_point s_empty_since;
++static u64 s_empty_us = 0, s_empties = 0;
++static bool s_empty = false;
++static u64 s_ram_lists = 0, s_tex_bytes = 0, s_tex_us = 0, s_tex_full = 0;
 +static s32 s_dirty_top = EFB_HEIGHT, s_dirty_bottom = -1;  // rows the FPGA changed since the ARM looked
-+static u64 s_lists = 0, s_tris = 0, s_wait_us = 0, s_down_us = 0, s_fpga_cycles = 0, s_syncs = 0, s_pics = 0;
++static u64 s_all_pics = 0, s_batches = 0;
++static u64 s_lists = 0, s_tris = 0, s_down_us = 0, s_fpga_cycles = 0, s_syncs = 0, s_pics = 0;
 +// A clear of the whole EFB that starts a list is done by the core's tile fill instead of as a box.
 +static bool s_pend_clear = false;
 +static u32 s_pend_rgba = 0, s_pend_z = 0, s_pend_color = 0;
 +static bool s_force_box = false;
++enum WaitFor
++{
++  WAIT_LIST,
++  WAIT_PICTURE,
++  WAIT_SYNC,
++  WAIT_TEXTURES
++};
++static u64 s_wait_us[4] = {};
 +static u64 s_k[4] = {}, s_px = 0, s_box = 0, s_area = 0;
 +
 +static bool Init()
@@ -4240,6 +4758,12 @@ index 0000000..737b87b
 +    return false;
 +  }
 +  s_mem = static_cast<u8*>(m);
++  if (!std::getenv("DOLPHIN_FPGA_NOSTORE") && !std::getenv("DOLPHIN_FPGA_CAP"))
++  {
++    void* t = mmap(nullptr, STORE_SIZE + COPY_MAP_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, STORE_PHYS);
++    if (t != MAP_FAILED)
++      s_store = static_cast<u8*>(t);
++  }
 +  s_ctrl = reinterpret_cast<volatile u64*>(s_mem);
 +  s_fb = static_cast<u8*>(f);
 +  s_fb_phys = u32(fix.smem_start);
@@ -4272,10 +4796,22 @@ index 0000000..737b87b
 +  return true;
 +}
 +
++static void Pump();
++
 +static bool On()
 +{
 +  if (!s_tried)
++    {
 +    s_on = Init();
++    if (s_on)
++      Fifo::g_gpu_loop_hook = [] {
++        if (!RenderThread::OwnsLists())
++          return false;
++        if (s_q_head != s_q_tail)
++          Pump();
++        return s_q_head != s_q_tail;
++      };
++  }
 +  return s_on;
 +}
 +
@@ -4284,29 +4820,203 @@ index 0000000..737b87b
 +  return u32(s_ctrl[4]);
 +}
 +
-+static void WaitIdle()
++// Copies made by the core (graphics thread only, but for the two atomics)
++struct DepthCopy
 +{
-+  if (!s_busy)
++  u32 address = 0, size = 0;  // in the game's memory; no copy if the size is 0
++  s32 width = 0, height = 0;
++  u32 number = 0;
++  bool pending = false;  // not in the game's memory yet
++  u64 hash = 0;          // of the game's memory once it is there
++  u32 checked_epoch = 0;
++  std::shared_ptr<Texture> texture;
++};
++static DepthCopy s_copies[NUM_COPIES];
++static u32 s_copy_number = 0;
++static std::atomic<u32> s_copy_started{0}, s_copy_seq{0};
++static u64 s_copies_made = 0, s_copy_wait_us = 0, s_copy_out_us = 0;
++
++// Copy the next waiting list into shared memory, if there is one and it fits.
++static void Place()
++{
++  while (s_q_place != s_q_tail)
++  {
++    Command& c = s_queue[s_q_place % QUEUE];
++    if (!c.from)
++    {
++      ++s_q_place;
++      continue;
++    }
++    if (s_shared_used == NUM_LISTS)
++      return;
++    const u32 off = LIST_OFF + s_shared_next * LIST_TRIS * sizeof(Record);
++    std::memcpy(s_fb + off, c.from, (c.w[5] >> 32 & 0xffff) * sizeof(Record));
++    c.w[5] = (c.w[5] & ~0xffffffffull) | (s_fb_phys + off);
++    c.from = nullptr;
++    s_shared_next = (s_shared_next + 1) % NUM_LISTS;
++    ++s_shared_used;
++    --s_ram_used;
++    ++s_q_place;
++    return;
++  }
++}
++
++static void Pump()
++{
++  if (s_running)
++  {
++    if (Done() != s_seq)
++    {
++      Place();
++      return;
++    }
++    s_fpga_cycles += u32(s_ctrl[8]);
++    s_px += s_ctrl[8] >> 32;
++    const u64 k = s_ctrl[11];
++    for (int i = 0; i < 4; ++i)
++      s_k[i] += (k >> (16 * i)) & 0xffff;
++    s_running = false;
++    s_lists_out -= s_running_list;
++    s_shared_used -= s_running_list;
++    s_pics_out -= s_running_pic;
++  }
++  if (s_q_head == s_q_tail)
++  {
++    if (!s_empty)
++    {
++      s_empty = true;
++      ++s_empties;
++      s_empty_since = std::chrono::steady_clock::now();
++    }
++    return;
++  }
++  if (s_empty)
++  {
++    s_empty = false;
++    s_empty_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - s_empty_since).count();
++  }
++  if (s_queue[s_q_head % QUEUE].from)
++    Place();
++  else if (s_q_place == s_q_head)
++    ++s_q_place;
++  const Command& c = s_queue[s_q_head++ % QUEUE];
++  if (c.list)
++  {
++    s_ctrl[7] = c.w[7];
++    s_ctrl[9] = c.w[9];
++  }
++  else
++  {
++    s_ctrl[2] = c.w[2];
++    s_ctrl[3] = c.w[3];
++    if (!c.copy)
++      s_ctrl[10] = c.w[10];
++  }
++  s_ctrl[5] = c.w[5];
++  s_ctrl[6] = c.w[6];
++  s_ctrl[1] = c.w[1];
++  __asm__ volatile("dsb" ::: "memory");
++  s_ctrl[0] = ++s_seq | SIGNATURE;
++  if (c.copy)
++  {
++    s_copy_seq.store(s_seq);
++    s_copy_started.store(c.copy);
++  }
++  s_running = true;
++  s_running_list = c.list;
++  s_running_pic = !c.list && !c.copy;
++}
++
++template <typename F>
++static void WaitUntil(WaitFor why, F ready)
++{
++  Pump();
++  if (ready())
 +    return;
 +  const auto start = std::chrono::steady_clock::now();
-+  while (Done() != s_seq)
++  auto progress = start;
++  u32 seq = s_seq;
++  while (!ready())
 +  {
-+    if (std::chrono::steady_clock::now() - start > std::chrono::seconds(2))
++    Pump();
++    const auto now = std::chrono::steady_clock::now();
++    if (seq != s_seq)
++    {
++      seq = s_seq;
++      progress = now;
++    }
++    if (now - progress > std::chrono::seconds(2))
 +    {
 +      std::fprintf(stderr, "FPGA: no answer from the core, drawing stopped\n");
-+      s_on = false;
++      s_on = s_running = false;
++      s_q_head = s_q_tail;
++      s_lists_out = s_pics_out = 0;
++      s_shared_used = s_ram_used = 0;
++      s_q_place = s_q_tail;
 +      break;
 +    }
 +  }
-+  s_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(
-+                   std::chrono::steady_clock::now() - start)
-+                   .count();
-+  s_fpga_cycles += u32(s_ctrl[8]);
-+  s_px += s_ctrl[8] >> 32;
-+  const u64 k = s_ctrl[11];
-+  for (int i = 0; i < 4; ++i)
-+    s_k[i] += (k >> (16 * i)) & 0xffff;
-+  s_busy = false;
++  s_wait_us[why] += std::chrono::duration_cast<std::chrono::microseconds>(
++                        std::chrono::steady_clock::now() - start)
++                        .count();
++}
++
++static void WaitIdle(WaitFor why)
++{
++  WaitUntil(why, [] { return !s_running && s_q_head == s_q_tail; });
++}
++
++static void Push(const Command& c)
++{
++  WaitUntil(WAIT_LIST, [] { return s_q_tail - s_q_head < QUEUE; });
++  s_queue[s_q_tail++ % QUEUE] = c;
++  s_lists_out += c.list;
++  s_pics_out += !c.list && !c.copy;
++  Pump();
++}
++
++// Where each thread's time went since the last call: running, waiting for a core, or blocked.
++static void ThreadTimes(s64 ms)
++{
++  static std::map<int, std::pair<u64, u64>> before;
++  DIR* const dir = opendir("/proc/self/task");
++  if (!dir)
++    return;
++  std::string line;
++  while (const dirent* const entry = readdir(dir))
++  {
++    const int id = std::atoi(entry->d_name);
++    if (id == 0)
++      continue;
++    char path[64], name[32] = "";
++    unsigned long long run = 0, queued = 0;
++    std::snprintf(path, sizeof path, "/proc/self/task/%d/schedstat", id);
++    if (FILE* const f = std::fopen(path, "r"))
++    {
++      if (std::fscanf(f, "%llu %llu", &run, &queued) != 2)
++        run = queued = 0;
++      std::fclose(f);
++    }
++    std::snprintf(path, sizeof path, "/proc/self/task/%d/comm", id);
++    if (FILE* const f = std::fopen(path, "r"))
++    {
++      if (std::fgets(name, sizeof name, f))
++        name[std::strcspn(name, "\n")] = 0;
++      std::fclose(f);
++    }
++    auto& old = before[id];
++    const u64 ran = (run - old.first) / 1000000, waited = (queued - old.second) / 1000000;
++    old = {run, queued};
++    if (ran + waited >= 20)
++    {
++      char text[128];
++      std::snprintf(text, sizeof text, "%s %s: ran %llu, queued %llu, blocked %lld", line.empty() ? "" : ";", name,
++                    (unsigned long long)ran, (unsigned long long)waited, (long long)(ms - s64(ran + waited)));
++      line += text;
++    }
++  }
++  closedir(dir);
++  std::fprintf(stderr, "TIME: of %lld ms:%s\n", (long long)ms, line.c_str());
 +}
 +
 +static void Stats()
@@ -4316,27 +5026,142 @@ index 0000000..737b87b
 +  if (now - last > std::chrono::seconds(5))
 +  {
 +    std::fprintf(stderr,
-+                 "FPGA: %llu lists, %llu triangles, %llu syncs, %llu pictures, FPGA busy %llu ms, "
-+                 "ARM waited %llu ms, copied back %llu ms; FPGA drawing %llu ms, texture waits %llu ms, "
++                 "FPGA: %llu lists, %llu batches, %llu records, %llu syncs, %llu pictures, FPGA busy %llu ms, "
++                 "ARM waited %llu ms (lists %llu, pictures %llu, reading back %llu, textures %llu), copied back %llu ms; FPGA drawing %llu ms, texture waits %llu ms, "
 +                 "tile loads %llu ms, tile stores %llu ms; %llu k pixels written, %llu k in boxes, %llu k in triangles\n",
-+                 (unsigned long long)s_lists, (unsigned long long)s_tris, (unsigned long long)s_syncs,
++                 (unsigned long long)s_lists, (unsigned long long)s_batches, (unsigned long long)s_tris, (unsigned long long)s_syncs,
 +                 (unsigned long long)s_pics, (unsigned long long)(s_fpga_cycles / 100000),
-+                 (unsigned long long)(s_wait_us / 1000), (unsigned long long)(s_down_us / 1000),
++                 (unsigned long long)((s_wait_us[0] + s_wait_us[1] + s_wait_us[2] + s_wait_us[3]) / 1000),
++                 (unsigned long long)(s_wait_us[0] / 1000), (unsigned long long)(s_wait_us[1] / 1000),
++                 (unsigned long long)(s_wait_us[2] / 1000), (unsigned long long)(s_wait_us[3] / 1000),
++                 (unsigned long long)(s_down_us / 1000),
 +                 (unsigned long long)(s_k[0] * 256 / 100000), (unsigned long long)(s_k[1] * 256 / 100000),
 +                 (unsigned long long)(s_k[2] * 256 / 100000), (unsigned long long)(s_k[3] * 256 / 100000),
 +                 (unsigned long long)(s_px / 1000), (unsigned long long)(s_box / 1000),
 +                 (unsigned long long)(s_area / 1000));
++    std::fprintf(stderr, "FPGA: %llu lists by way of ordinary memory, %llu + %llu kB of textures in %llu ms, texture memory full %llu times, core had nothing to do %llu times, %llu ms of %llu ms\n",
++                 (unsigned long long)s_ram_lists, (unsigned long long)(s_tex_bytes / 1024), (unsigned long long)(s_store_bytes / 1024),
++                 (unsigned long long)(s_tex_us / 1000), (unsigned long long)s_tex_full, (unsigned long long)s_empties,
++                 (unsigned long long)(s_empty_us / 1000),
++                 (unsigned long long)std::chrono::duration_cast<std::chrono::milliseconds>(now - last).count());
++    std::fprintf(stderr, "FPGA: %llu depth copies made by the core; waited %llu ms for them, %llu ms to put them into memory\n",
++                 (unsigned long long)s_copies_made, (unsigned long long)(s_copy_wait_us / 1000),
++                 (unsigned long long)(s_copy_out_us / 1000));
++    s_copies_made = s_copy_wait_us = s_copy_out_us = 0;
++    s_empties = s_empty_us = 0;
++    ThreadTimes(std::chrono::duration_cast<std::chrono::milliseconds>(now - last).count());
++    std::fprintf(stderr, "WAIT: CPU thread waited %llu times for the graphics thread, %llu ms, %llu times asleep, %llu times with commands left\n",
++                 (unsigned long long)std::exchange(Fifo::g_flushes, 0), (unsigned long long)std::exchange(Fifo::g_flush_us, 0) / 1000,
++                 (unsigned long long)std::exchange(Fifo::g_flush_slept, 0), (unsigned long long)std::exchange(Fifo::g_flush_working, 0));
++    std::fprintf(stderr, "FPGA: graphics thread waited %llu ms for a free batch and %llu ms for all of them, drew %llu chunks; "
++                 "drawing thread had nothing to do for %llu ms\n",
++                 (unsigned long long)(RenderThread::g_full_us / 1000), (unsigned long long)(RenderThread::g_drain_us / 1000),
++                 (unsigned long long)RenderThread::g_helped, (unsigned long long)(RenderThread::g_idle_us / 1000));
++    RenderThread::g_full_us = RenderThread::g_drain_us = RenderThread::g_helped = RenderThread::g_idle_us = 0;
++    s_ram_lists = s_store_bytes = s_tex_bytes = s_tex_us = s_tex_full = 0;
 +    s_px = s_box = s_area = 0;
 +    s_k[0] = s_k[1] = s_k[2] = s_k[3] = 0;
-+    s_lists = s_tris = s_syncs = s_pics = s_fpga_cycles = s_wait_us = s_down_us = 0;
++    s_batches = 0;
++    s_lists = s_tris = s_syncs = s_pics = s_fpga_cycles = s_down_us = 0;
++    s_wait_us[0] = s_wait_us[1] = s_wait_us[2] = s_wait_us[3] = 0;
 +    last = now;
 +  }
 +}
 +
-+static Record* ListBase(u32 list)
++// Find room for the next list: in shared memory if no earlier list still has to go there.
++static void StartList()
 +{
-+  return reinterpret_cast<Record*>(s_fb + LIST_OFF + list * LIST_TRIS * sizeof(Record));
++  Pump();
++  if (s_ram_used == 0 && s_shared_used < NUM_LISTS)
++  {
++    s_list_base = reinterpret_cast<Record*>(s_fb + LIST_OFF + s_shared_next * LIST_TRIS * sizeof(Record));
++    s_shared_next = (s_shared_next + 1) % NUM_LISTS;
++    ++s_shared_used;
++    return;
++  }
++  WaitUntil(WAIT_LIST, [] { return s_ram_used < NUM_RAM_LISTS; });
++  if (s_ram.empty())
++    s_ram.resize(NUM_RAM_LISTS * LIST_TRIS);
++  s_list_base = &s_ram[s_ram_next * LIST_TRIS];
++  s_ram_next = (s_ram_next + 1) % NUM_RAM_LISTS;
++  ++s_ram_used;
++  ++s_ram_lists;
 +}
++
++// DOLPHIN_FPGA_CAP=file:first:count records the draw lists of some pictures, with the memory they need,
++// for fpga/test/gcreplay.c to draw again with any version of the core.
++static FILE* s_cap = nullptr;
++static u32 s_cap_top = 0, s_cap_gen = 0;
++static std::atomic<u32> s_tex_generation = 0;  // counts the times the texture memory was started again
++static u32 s_tex_top = TEX_OFF;
++static bool s_tex_same = false;   // no texture memory was used again since the last list
++static void CapWrite(const char* tag, u32 a, u32 n, const void* data)
++{
++  const u32 head[3] = {u32(tag[0]) | u32(tag[1]) << 8, a, n};
++  std::fwrite(head, 4, 3, s_cap);
++  std::fwrite(data, 1, n, s_cap);
++}
++static void Capture(u64 pictures, const Command& cmd)
++{
++  static u64 first = 0, count = 0;
++  static std::string name;
++  static const bool want = [] {
++    const char* e = std::getenv("DOLPHIN_FPGA_CAP");
++    const char* c = e ? std::strchr(e, ':') : nullptr;
++    if (!c)
++      return false;
++    name.assign(e, c - e);
++    return std::sscanf(c + 1, "%llu:%llu", (unsigned long long*)&first, (unsigned long long*)&count) == 2;
++  }();
++  if (!want || pictures < first)
++    return;
++  if (!s_cap && pictures < first + count)
++  {
++    s_cap = std::fopen(name.c_str(), "wb");
++    if (!s_cap)
++      return;
++    CapWrite("FB", s_fb_phys, 0, "");
++    CapWrite("MF", EFB_OFF, s_tex_top - EFB_OFF, s_fb + EFB_OFF);
++    CapWrite("MD", DEPTH_OFF, STRIDE * TILES_Y * 32, s_mem + DEPTH_OFF);
++    s_cap_top = s_tex_top;
++    s_cap_gen = s_tex_generation;
++  }
++  if (!s_cap)
++    return;
++  if (pictures >= first + count)
++  {
++    std::fclose(s_cap);
++    s_cap = nullptr;
++    first = ~0ull;
++    std::fprintf(stderr, "FPGA: recorded\n");
++    return;
++  }
++  if (s_cap_gen != s_tex_generation)
++  {
++    s_cap_gen = s_tex_generation;
++    s_cap_top = TEX_OFF;
++  }
++  if (s_tex_top > s_cap_top)
++    CapWrite("MF", s_cap_top, s_tex_top - s_cap_top, s_fb + s_cap_top);
++  s_cap_top = s_tex_top;
++  const u64 regs[4] = {cmd.w[5], cmd.w[6], cmd.w[7], cmd.w[9]};
++  CapWrite("RG", s_tex_same, sizeof regs, regs);
++  CapWrite("LS", s_list, s_count * sizeof(Record), s_list_base);
++}
++
++// Where a thread's records go while a batch is worked out on two threads (nullptr: straight into the draw list)
++struct Slot
++{
++  std::vector<Record> records;  // the first count of them are used
++  u32 count;
++  u32 generation;
++  s32 top, bottom;
++  u64 box, area;
++  bool failed;
++};
++static Slot s_slots[SPLIT_SLOTS];
++static thread_local Slot* s_slot = nullptr;
++static thread_local bool s_helper = false;  // not the graphics thread: must not submit or wait
 +
 +static void Clear(s32 left, s32 right, s32 top, s32 bottom, u32 color, u32 depth, bool color_on,
 +                  bool depth_on);
@@ -4352,20 +5177,32 @@ index 0000000..737b87b
 +  }
 +  if (s_count == 0)
 +    return;
-+  WaitIdle();
-+  const u32 list_phys = s_fb_phys + LIST_OFF + s_list * LIST_TRIS * sizeof(Record);
-+  s_ctrl[5] = list_phys | u64(s_count) << 32;
-+  s_ctrl[6] = (s_fb_phys + EFB_OFF) | u64(STRIDE) << 32 | u64(TILES_X) << 48 | u64(TILES_Y) << 56;
-+  s_ctrl[7] = s_pend_rgba | u64(s_pend_z) << 32;
-+  s_ctrl[9] = (CTRL_PHYS + DEPTH_OFF) | u64(!s_pend_clear) << 32 | 1ull << 33;
++  const u8* const base = reinterpret_cast<const u8*>(s_list_base);
++  const bool shared = base >= s_fb && base < s_fb + s_fb_size;
++  const u32 list_phys = shared ? s_fb_phys + u32(base - s_fb) : 0;
++  static const bool keep = !std::getenv("DOLPHIN_FPGA_FLUSH");
++  Command c{};
++  c.list = true;
++  c.from = shared ? nullptr : s_list_base;
++  c.w[5] = list_phys | u64(s_count) << 32 | u64(keep && s_tex_same) << 48;
++  c.w[6] = (s_fb_phys + EFB_OFF) | u64(STRIDE) << 32 | u64(TILES_X) << 48 | u64(TILES_Y) << 56;
++  c.w[7] = s_pend_rgba | u64(s_pend_z) << 32;
++  c.w[9] = (CTRL_PHYS + DEPTH_OFF) | u64(!s_pend_clear) << 32 | 1ull << 33;
++  c.w[1] = s_fb_phys | 1ull << 32 | 1ull << 34;
++  Capture(s_all_pics, c);
++  s_tex_same = true;
 +  s_pend_clear = false;
-+  s_ctrl[1] = s_fb_phys | 1ull << 32 | 1ull << 34;
-+  __sync_synchronize();
-+  s_ctrl[0] = ++s_seq | SIGNATURE;
-+  s_busy = true;
++  Push(c);
 +  ++s_lists;
 +  s_list = (s_list + 1) % NUM_LISTS;
 +  s_count = 0;
++  s_list_base = nullptr;
++  // The next list's memory must be free. DOLPHIN_FPGA_QUEUE=1 prepares only one list ahead.
++  static const u32 most = [] {
++    const char* e = std::getenv("DOLPHIN_FPGA_QUEUE");
++    return e ? std::clamp<u32>(std::atoi(e), 1, NUM_RAM_LISTS) : NUM_RAM_LISTS;
++  }();
++  WaitUntil(WAIT_LIST, [] { return s_lists_out <= most; });
 +}
 +
 +// The shading stages of a triangle must stay together in one list: the first asks for room for all.
@@ -4373,10 +5210,14 @@ index 0000000..737b87b
 +{
 +  if (s_count + room > LIST_TRIS)
 +    Submit();
++  else if ((s_count & 15) == 0 && s_q_head != s_q_tail)
++    Pump();
++  if (!s_list_base)
++    StartList();
 +  s_dirty_top = std::min(s_dirty_top, top);
 +  s_dirty_bottom = std::max(s_dirty_bottom, bottom);
 +  ++s_tris;
-+  return ListBase(s_list)[s_count++];
++  return s_list_base[s_count++];
 +}
 +
 +static u64 Pack(s64 lo, s64 hi)
@@ -4387,7 +5228,34 @@ index 0000000..737b87b
 +static s64 Fix(double v, double scale)
 +{
 +  const double r = v * scale;
-+  return r > 9.0e18 ? s64(9.0e18) : r < -9.0e18 ? s64(-9.0e18) : s64(r);
++  // s64(r) without a call: both halves are exact.
++  const double a = std::abs(r);
++  if (!(a <= 9.0e18))
++    return r > 0 ? s64(9.0e18) : r < 0 ? s64(-9.0e18) : 0;
++  const u32 high = u32(a * (1.0 / 4294967296.0));
++  const u32 low = u32(a - double(high) * 4294967296.0);
++  const s64 value = s64(u64(high) << 32 | low);
++  return r < 0 ? -value : value;
++}
++
++static double Floor(double v)
++{
++  if (!(std::abs(v) < 2147483647.0))
++    return std::floor(v);
++  const double t = double(s32(v));
++  return t > v ? t - 1.0 : t;
++}
++
++// 1 / 2^n
++static double InversePower(u32 n)
++{
++  return std::bit_cast<double>(u64(1023 - n) << 52);
++}
++
++// v / size, exact without dividing if size is a power of two
++static double DividedBySize(double v, u32 size)
++{
++  return (size & (size - 1)) == 0 ? v * InversePower(u32(std::countr_zero(size))) : v / double(size);
 +}
 +
 +static u64 BoxWord(s32 x0, s32 y0, s32 x1, s32 y1, bool zen, u32 zfunc, bool zwrite, bool cwrite)
@@ -4398,47 +5266,87 @@ index 0000000..737b87b
 +
 +// ---------------------------------------------------------------- textures
 +
-+struct Uploaded
++static void ForgetAddresses();
++
++static u32 s_area_generation[2] = {1, 1};  // of the textures in the framebuffer area, and in the store
++static std::mutex s_upload_lock;
++
++// Make room for bytes in one of the two areas, false if there is none.
++static bool MakeRoom(bool store, u32 bytes)
 +{
-+  u64 hash;
-+  u32 addr[11];
-+};
-+static std::map<const Texture*, Uploaded> s_uploaded;
-+static u32 s_tex_top = TEX_OFF;
-+static u32 s_tex_generation = 0;  // counts the times the texture memory was started again
++  if (store ? s_store_top + bytes <= STORE_SIZE : s_tex_top + bytes <= s_fb_size)
++    return true;
++  if (s_helper)
++    return false;  // the graphics thread has to do this
++  // Full: start again once nothing in flight uses the old textures.
++  Submit();
++  WaitIdle(WAIT_TEXTURES);
++  ++s_area_generation[store];
++  ForgetAddresses();
++  s_tex_generation.fetch_add(1);
++  s_tex_same = false;
++  (store ? s_store_top : s_tex_top) = store ? 0 : TEX_OFF;
++  ++s_tex_full;
++  return bytes <= (store ? STORE_SIZE : s_fb_size - TEX_OFF);
++}
++
++// The store's memory takes one bus transfer for each store instruction, so use the biggest ones.
++static void CopyToStore(u8* to, const u8* from, u32 bytes)
++{
++  while (bytes >= 64)
++  {
++    __asm__ volatile("vldmia %1!, {d0-d7}\n vstmia %0!, {d0-d7}\n"
++                     : "+r"(to), "+r"(from)
++                     :
++                     : "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "memory");
++    bytes -= 64;
++  }
++  if (bytes)
++    std::memcpy(to, from, bytes);
++}
 +
 +static u32 Upload(const Texture* tex, u32 level)
 +{
-+  auto it = s_uploaded.find(tex);
-+  if (it == s_uploaded.end() || it->second.hash != tex->hash)
-+  {
-+    Uploaded u{};
-+    u.hash = tex->hash;
-+    it = s_uploaded.insert_or_assign(tex, u).first;
-+  }
-+  if (it->second.addr[level])
-+    return it->second.addr[level];
++  if (tex->fixed_addr)
++    return tex->fixed_addr;
++  std::lock_guard<std::mutex> lock(s_upload_lock);
++  const bool store = s_store && !tex->changes;
++  if (tex->fpga_generation == s_area_generation[store] && tex->fpga_addr[level])
++    return tex->fpga_addr[level];
 +  const Texture::Level& l = tex->levels[level];
 +  const u32 bytes = (u32(l.width) * u32(l.height) * 4 + 63) & ~63u;
-+  if (s_tex_top + bytes > s_fb_size)
++  if (!MakeRoom(store, bytes))
++    return 0;
++  if (tex->fpga_generation != s_area_generation[store])
 +  {
-+    // Full: start again once nothing in flight uses the old textures.
-+    Submit();
-+    WaitIdle();
-+    s_uploaded.clear();
-+    ++s_tex_generation;
-+    s_tex_top = TEX_OFF;
-+    it = s_uploaded.insert_or_assign(tex, Uploaded{tex->hash, {}}).first;
-+    if (bytes > s_fb_size - TEX_OFF)
-+      return 0;
++    std::memset(tex->fpga_addr, 0, sizeof tex->fpga_addr);
++    tex->fpga_generation = s_area_generation[store];
 +  }
-+  const u32 off = s_tex_top;
-+  s_tex_top += bytes;
++  u32& top = store ? s_store_top : s_tex_top;
++  u8* const to = (store ? s_store : s_fb) + top;
++  const u32 phys = (store ? STORE_PHYS : s_fb_phys) + top;
++  top += bytes;
++  const auto start = std::chrono::steady_clock::now();
 +  const u32* src = tex->pixels.data() + l.offset;
-+  for (s32 y = 0; y < l.height; ++y)
-+    std::memcpy(s_fb + off + size_t(y) * l.width * 4, src + size_t(y) * l.stride, size_t(l.width) * 4);
-+  it->second.addr[level] = s_fb_phys + off;
-+  return s_fb_phys + off;
++  if (store)
++  {
++    // Whole rows after each other, so that hardly any transfer is a small one
++    static std::vector<u32> packed;
++    packed.resize(bytes / 4);
++    for (s32 y = 0; y < l.height; ++y)
++      std::memcpy(&packed[size_t(y) * l.width], src + size_t(y) * l.stride, size_t(l.width) * 4);
++    CopyToStore(to, reinterpret_cast<const u8*>(packed.data()), bytes);
++    s_store_bytes += bytes;
++  }
++  else
++  {
++    for (s32 y = 0; y < l.height; ++y)
++      std::memcpy(to + size_t(y) * l.width * 4, src + size_t(y) * l.stride, size_t(l.width) * 4);
++    s_tex_bytes += bytes;
++  }
++  s_tex_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
++  tex->fpga_addr[level] = phys;
++  return phys;
 +}
 +
 +// ---------------------------------------------------------------- triangles
@@ -4468,9 +5376,11 @@ index 0000000..737b87b
 +    FOG
 +  } kind;
 +  const Texture* tex;
++  std::shared_ptr<const Texture> hold;  // the same: a batch may be drawn after the texture was replaced
 +  u8 texmap, coord;
 +  s8 channel;   // vertex colour, or -1 for none
 +  s8 tex_from;  // an earlier pass with the same texture and coordinate, or -1
++  std::atomic<u32> addr[11];  // where Upload has put its levels, 0 for not yet
 +};
 +struct Batch
 +{
@@ -4483,6 +5393,14 @@ index 0000000..737b87b
 +  u32 zfunc;
 +};
 +static Batch s_now;
++static Batch* s_cur = &s_now;  // the one being drawn
++
++static void ForgetAddresses()
++{
++  for (Pass& P : s_cur->pass)
++    for (auto& a : P.addr)
++      a.store(0, std::memory_order_relaxed);
++}
 +
 +static u32 Swizzle(u32 table)
 +{
@@ -4491,9 +5409,12 @@ index 0000000..737b87b
 +         u32(swap[ColorChannel::Blue]) << 4 | u32(swap[ColorChannel::Alpha]) << 6;
 +}
 +
-+static void SetupPasses()
++static void SetupPasses(Batch& B)
 +{
-+  Batch& B = s_now;
++  ++s_batches;
++  for (Pass& P : B.pass)
++    for (auto& a : P.addr)
++      a.store(0, std::memory_order_relaxed);
 +  B.number = s_batch;
 +  B.valid = true;
 +  const u32 stages = bpmem.genMode.numtevstages + 1;
@@ -4518,6 +5439,7 @@ index 0000000..737b87b
 +    P.channel = channel == RasColorChan::Color0 ? 0 : channel == RasColorChan::Color1 ? 1 : -1;
 +    P.kind = Pass::PLAIN;
 +    P.tex = nullptr;
++    P.hold.reset();
 +    P.tex_from = -1;
 +    if (order.getEnable(odd))
 +    {
@@ -4529,6 +5451,8 @@ index 0000000..737b87b
 +        P.tex = GetTexture(P.texmap);
 +        if (!P.tex)
 +          P.kind = Pass::PLAIN;
++        else
++          P.hold = s_last_texture;
 +        for (u32 m = 0; m < n && P.tex; ++m)
 +          if (B.pass[m].kind == Pass::TEXTURED && B.pass[m].texmap == P.texmap && B.pass[m].coord == P.coord)
 +          {
@@ -4613,7 +5537,7 @@ index 0000000..737b87b
 +                u64(wrap_t & 3) << 56 | 1ull << 58);
 +}
 +
-+static void SetTexture(Record& R, const Pass& P, const Bounds& box, const OutputVertexData* v0,
++static void SetTexture(Record& R, Pass& P, const Bounds& box, const OutputVertexData* v0,
 +                       const OutputVertexData* v1, const OutputVertexData* v2, const Slope& ws,
 +                       const Slope (&ts)[8][3])
 +{
@@ -4663,13 +5587,20 @@ index 0000000..737b87b
 +    }
 +  }
 +  const Texture::Level& l = tex->levels[level];
-+  const u32 addr = Upload(tex, level);
++  u32 addr = P.addr[level].load(std::memory_order_relaxed);
++  if (!addr)
++  {
++    addr = Upload(tex, level);
++    P.addr[level].store(addr, std::memory_order_relaxed);
++    if (!addr && s_helper)
++      s_slot->failed = true;
++  }
 +  if (!addr || l.width <= 0 || l.width > 2048 || l.height <= 0 || l.height > 2048)
 +    return;
 +  // q scaled so its largest value is 2^24; s and t in 1/256 texel of this level.
 +  const double k = 16777216.0 / qmax;
 +  const double lv = double(1 << level);
-+  const double st_scale = k * 256.0 / lv;
++  const double st_scale = k * 256.0 * InversePower(level);
 +  // Move the texture by whole periods so the numbers stay small. The middle of the corners is inside.
 +  const double sw[3] = {w[0], w[1], w[2]};
 +  double um = 0, vm = 0, qm = 0;
@@ -4680,8 +5611,9 @@ index 0000000..737b87b
 +    vm += vs[i]->texCoords[coord].y * sw[i];
 +    qm += (proj ? z[i] : 1.0) * sw[i];
 +  }
-+  const double su = std::floor(um / qm / lv / (2.0 * l.width)) * 2.0 * l.width;
-+  const double sv = std::floor(vm / qm / lv / (2.0 * l.height)) * 2.0 * l.height;
++  const double ilv = InversePower(level);
++  const double su = Floor(DividedBySize(um / qm * ilv, 2 * u32(l.width))) * 2.0 * l.width;
++  const double sv = Floor(DividedBySize(vm / qm * ilv, 2 * u32(l.height))) * 2.0 * l.height;
 +  const WrapMode wrs = unit.texMode0.wrap_s, wrt = unit.texMode0.wrap_t;
 +  const auto plane = [&](const Slope& p, double off, s64* out) {
 +    out[0] = Fix(PlaneAt(p, x0, y0) - off * lv * PlaneAt(qs, x0, y0), st_scale * 65536.0);
@@ -4749,15 +5681,24 @@ index 0000000..737b87b
 +                     const OutputVertexData* v2, const Slope& zs, const Slope& ws,
 +                     const Slope (&cs)[2][4], const Slope (&ts)[8][3])
 +{
-+  if (!s_now.valid || s_now.number != s_batch)
-+    SetupPasses();
-+  const Batch& B = s_now;
++  if (s_cur == &s_now && (!s_now.valid || s_now.number != s_batch))
++    SetupPasses(s_now);
++  Batch& B = *s_cur;
++  if (s_slot && s_slot->failed)
++    return;
 +  const Bounds box{minx, miny, maxx - 1, maxy - 1};
 +  const s32 x0 = box.x0, y0 = box.y0;
-+  s_box += u64(std::max(0, maxx - minx)) * u64(std::max(0, maxy - miny));
-+  s_area += u64(std::abs((v1->screenPosition.x - v0->screenPosition.x) * (v2->screenPosition.y - v0->screenPosition.y) -
++  (s_slot ? s_slot->box : s_box) += u64(std::max(0, maxx - minx)) * u64(std::max(0, maxy - miny));
++  (s_slot ? s_slot->area : s_area) += u64(std::abs((v1->screenPosition.x - v0->screenPosition.x) * (v2->screenPosition.y - v0->screenPosition.y) -
 +                         (v2->screenPosition.x - v0->screenPosition.x) * (v1->screenPosition.y - v0->screenPosition.y)) / 2);
-+  static Record r[17];
++  static thread_local Record own[17];
++  Record* r = own;
++  if (s_slot)
++  {
++    if (s_slot->count + 17 > s_slot->records.size())
++      s_slot->records.resize(std::max<size_t>(256, s_slot->records.size() * 2));
++    r = &s_slot->records[s_slot->count];
++  }
 +  // An upload that finds the texture memory full starts it again, which loses this triangle's
 +  // earlier textures: do them all once more.
 +  for (int attempt = 0; attempt < 2; ++attempt)
@@ -4765,7 +5706,7 @@ index 0000000..737b87b
 +    const u32 generation = s_tex_generation;
 +    for (u32 n = 0; n < B.passes; ++n)
 +    {
-+      const Pass& P = B.pass[n];
++      Pass& P = B.pass[n];
 +      if (P.kind == Pass::TEXTURED && P.tex_from >= 0)
 +        std::memcpy(&r[n].w[16], &r[P.tex_from].w[16], 10 * sizeof(s64));
 +      else if (P.kind == Pass::TEXTURED)
@@ -4826,8 +5767,51 @@ index 0000000..737b87b
 +    R.w[30] = B.regs[1];
 +    R.w[31] = B.regs[2];
 +  }
++  if (s_slot)
++  {
++    s_slot->count += B.passes;
++    s_slot->top = std::min(s_slot->top, y0);
++    s_slot->bottom = std::max(s_slot->bottom, box.y1);
++    return;
++  }
 +  for (u32 n = 0; n < B.passes; ++n)
-+    std::memcpy(static_cast<void*>(&NewRecord(y0, box.y1, B.passes - n)), &r[n], sizeof(Record));
++    CopyToStore(reinterpret_cast<u8*>(&NewRecord(y0, box.y1, B.passes - n)), reinterpret_cast<const u8*>(&r[n]), sizeof(Record));
++}
++
++
++static void SplitStart(u32 slot)
++{
++  Slot& S = s_slots[slot];
++  S.count = 0;
++  // Read before any texture address: if the texture memory starts again after this, the chunk is drawn again.
++  S.generation = s_tex_generation.load();
++  S.top = EFB_HEIGHT;
++  S.bottom = -1;
++  S.box = S.area = 0;
++  S.failed = false;
++  s_slot = &S;
++}
++
++static u32 SplitStop()
++{
++  const u32 slot = u32(s_slot - s_slots);
++  s_slot = nullptr;
++  // Textures this thread has written must be in memory before the graphics thread starts the core on them.
++  __asm__ volatile("dsb" ::: "memory");
++  return slot;
++}
++
++static bool SplitAdd(u32 slot)
++{
++  const Slot& S = s_slots[slot];
++  if (S.failed || S.generation != s_tex_generation.load())
++    return false;
++  const u32 passes = s_cur->passes, count = S.count;
++  for (u32 i = 0; i < count; ++i)
++    CopyToStore(reinterpret_cast<u8*>(&NewRecord(S.top, S.bottom, passes - i % passes)), reinterpret_cast<const u8*>(&S.records[i]), sizeof(Record));
++  s_box += S.box;
++  s_area += S.area;
++  return true;
 +}
 +
 +static void Clear(s32 left, s32 right, s32 top, s32 bottom, u32 color, u32 depth, bool color_on,
@@ -4865,22 +5849,198 @@ index 0000000..737b87b
 +static void Picture(s32 left, s32 top, s32 right, s32 bottom)
 +{
 +  Submit();
-+  WaitIdle();
++  // DOLPHIN_FPGA_HASH=n: print a checksum of the EFB (colour and depth) every n pictures, to compare two builds.
++  static const u32 hash_every = std::getenv("DOLPHIN_FPGA_HASH") ? std::atoi(std::getenv("DOLPHIN_FPGA_HASH")) : 0;
++  if (hash_every != 0 && s_all_pics % hash_every == 0)
++  {
++    WaitIdle(WAIT_SYNC);
++    static std::vector<u32> copy(EFB_WIDTH * EFB_HEIGHT * 2);
++    std::memcpy(copy.data(), s_fb + EFB_OFF, STRIDE * EFB_HEIGHT);
++    for (u32 i = 0; i < EFB_WIDTH * EFB_HEIGHT; ++i)
++      copy[EFB_WIDTH * EFB_HEIGHT + i] = reinterpret_cast<volatile u32*>(s_mem + DEPTH_OFF)[i] & 0xffffff;
++    std::fprintf(stderr, "HASH %llu %016llx\n", (unsigned long long)s_all_pics,
++                 (unsigned long long)Common::GetHash64(reinterpret_cast<const u8*>(copy.data()), u32(copy.size() * 4), 0));
++  }
 +  left = std::clamp<s32>(left, 0, EFB_WIDTH - 2) & ~1;
 +  top = std::clamp<s32>(top, 0, EFB_HEIGHT - 1);
 +  const u32 rows = u32(std::clamp<s32>(bottom - top, 1, 480));
 +  const u32 words = std::min<u32>((u32((right - left + 1) / 2) + 63) & ~63u, 320);
-+  s_ctrl[2] = s_fb_phys + EFB_OFF + u32(top) * STRIDE + u32(left) * 4;
-+  s_ctrl[3] = s_fb_phys;
-+  s_ctrl[5] = words | u64(rows) << 16;
-+  s_ctrl[6] = u64(STRIDE) << 32 | u64(2560) << 48;
-+  s_ctrl[10] = (words * 2) | u64(rows) << 16 | u64(2560) << 32;
-+  s_ctrl[1] = s_fb_phys | 1ull << 32 | 1ull << 35;
-+  __sync_synchronize();
-+  s_ctrl[0] = ++s_seq | SIGNATURE;
-+  s_busy = true;
++  Command c{};
++  c.w[2] = s_fb_phys + EFB_OFF + u32(top) * STRIDE + u32(left) * 4;
++  c.w[3] = s_fb_phys;
++  c.w[5] = words | u64(rows) << 16;
++  c.w[6] = u64(STRIDE) << 32 | u64(2560) << 48;
++  c.w[10] = (words * 2) | u64(rows) << 16 | u64(2560) << 32;
++  c.w[1] = s_fb_phys | 1ull << 32 | 1ull << 35;
++  Push(c);
++  // Not too many pictures ahead: that would delay what the player sees.
++  WaitUntil(WAIT_PICTURE, [] { return s_pics_out <= 2; });
++  // Without a graphics thread, or in the old way, nobody might come by to start it later.
++  static const bool later = (RenderThread::Active() || Core::System::GetInstance().IsDualCoreMode()) &&
++                            !std::getenv("DOLPHIN_FPGA_QUEUE");
++  if (!later)
++    WaitUntil(WAIT_PICTURE, [] { return s_q_head == s_q_tail; });
 +  ++s_pics;
++  ++s_all_pics;
 +  Stats();
++}
++
++// Queue the copy of the depth buffer's upper part into one of the copy buffers, as a texture. The core does everything in
++// order, so triangles from before still see the old contents and those after it the new.
++static void CopyDepth(u32 slot, u32 number, s32 width, s32 height)
++{
++  Submit();
++  Command c{};
++  c.copy = number;
++  c.w[2] = CTRL_PHYS + DEPTH_OFF;
++  c.w[3] = STORE_PHYS + STORE_SIZE + slot * COPY_SIZE;
++  c.w[5] = u64(width / 2) | u64(height) << 16;
++  c.w[6] = u64(STRIDE) << 32 | u64(width * 4) << 48;
++  c.w[1] = s_fb_phys | 1ull << 32 | 1ull << 35 | 1ull << 36;
++  Push(c);
++  s_tex_same = false;
++}
++
++// Write a finished copy into the game's memory, in its own order: tiles of 4x4, alpha before intensity.
++static void FinishCopy(DepthCopy& copy)
++{
++  if (copy.size == 0 || !copy.pending)
++    return;
++  const auto start = std::chrono::steady_clock::now();
++  while (s_on)
++  {
++    if (RenderThread::OwnsLists())
++      Pump();
++    // (numbers only grow, and the core has finished everything up to Done())
++    if (s32(s_copy_started.load() - copy.number) > 0 ||
++        (s_copy_started.load() == copy.number && s32(Done() - s_copy_seq.load()) >= 0))
++      break;
++    if (!RenderThread::OwnsLists())
++      RenderThread::HelpOrYield();
++    if (std::chrono::steady_clock::now() - start > std::chrono::seconds(4))
++    {
++      std::fprintf(stderr, "FPGA: a copy never finished\n");
++      break;
++    }
++  }
++  const auto ready = std::chrono::steady_clock::now();
++  copy.pending = false;
++  u8* const to = Core::System::GetInstance().GetMemory().GetPointerForRange(copy.address, copy.size);
++  if (to)
++  {
++    const u8* const from = s_store + STORE_SIZE + size_t(&copy - s_copies) * COPY_SIZE;
++    alignas(64) static u32 rows[4 * EFB_WIDTH];
++    u8* out = to;
++    for (s32 y = 0; y < copy.height; y += 4)
++    {
++      CopyToStore(reinterpret_cast<u8*>(rows), from + size_t(y) * copy.width * 4, u32(copy.width) * 16);
++      for (s32 x = 0; x < copy.width; x += 4)
++      {
++        for (s32 i = 0; i < 4; ++i, out += 8)
++        {
++          const uint32x4_t v = vld1q_u32(&rows[i * copy.width + x]);
++          vst1_u16(reinterpret_cast<u16*>(out), vmovn_u32(vsliq_n_u32(vshrq_n_u32(v, 24), v, 8)));
++        }
++      }
++    }
++    copy.hash = Common::GetHash64(to, copy.size, 0);
++    static const bool print = std::getenv("DOLPHIN_COPY_HASH") != nullptr;
++    if (print)
++      std::fprintf(stderr, "COPYHASH f%u %016llx depth 1 format 11 by the core\n", copy.number, (unsigned long long)copy.hash);
++  }
++  s_copy_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(ready - start).count();
++  s_copy_out_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - ready).count();
++}
++
++static void FinishCopies(u32 begin, u32 end)
++{
++  for (DepthCopy& copy : s_copies)
++  {
++    if (copy.pending && begin < copy.address + copy.size && copy.address < end)
++      FinishCopy(copy);
++  }
++}
++
++// Returns whether the core makes this copy.
++static bool StartCopy(u32 address, u32 stride, const MathUtil::Rectangle<int>& rect, u32 copy_format, u32 pixel_format,
++                      bool half)
++{
++  // (the core has to know this command: DOLPHIN_FPGA_COPY=1 says so)
++  static const bool able = std::getenv("DOLPHIN_FPGA_COPY") != nullptr;
++  const s32 width = rect.GetWidth(), height = rect.GetHeight();
++  const u32 size = u32(width * height) * 2;
++  if (!able || !On() || !s_store || PixelFormat(pixel_format) != PixelFormat::Z24 ||
++      EFBCopyFormat(copy_format) != EFBCopyFormat::RG8 || half || rect.left != 0 || rect.top != 0 || width != EFB_WIDTH ||
++      height < 4 || (height & 3) || stride != u32(width) * 8)
++  {
++    FinishCopies(0, ~0u);
++    return false;
++  }
++  DepthCopy* slot = nullptr;
++  for (DepthCopy& copy : s_copies)
++  {
++    if (copy.size != 0 && address < copy.address + copy.size && copy.address < address + size)
++    {
++      if (copy.address == address && copy.size == size)
++        slot = &copy;  // is replaced: what it held need not reach the memory any more
++      else
++      {
++        FinishCopy(copy);
++        copy.size = 0;
++      }
++    }
++  }
++  if (!slot)
++  {
++    slot = &s_copies[0];
++    for (DepthCopy& copy : s_copies)
++    {
++      if (copy.size == 0 || (slot->size != 0 && s32(copy.number - slot->number) < 0))
++        slot = &copy;
++    }
++    FinishCopy(*slot);
++  }
++  const u32 index = u32(slot - s_copies);
++  *slot = DepthCopy{};
++  slot->address = address;
++  slot->size = size;
++  slot->width = width;
++  slot->height = height;
++  slot->number = ++s_copy_number;
++  slot->pending = true;
++  slot->texture = std::make_shared<Texture>();
++  for (auto& level : slot->texture->levels)
++    level = {0, u32(width), u32(height), width, height};
++  slot->texture->fixed_addr = STORE_PHYS + STORE_SIZE + index * COPY_SIZE;
++  if (RenderThread::Active())
++    RenderThread::CopyDepth(index, slot->number, width, height);
++  else
++    CopyDepth(index, slot->number, width, height);
++  ++s_copies_made;
++  return true;
++}
++
++// The copy with exactly this picture, if the game's memory still holds it
++static std::shared_ptr<Texture> FindCopy(u32 address, TextureFormat format, s32 width, s32 height, u32 levels)
++{
++  for (DepthCopy& copy : s_copies)
++  {
++    if (copy.size == 0 || copy.address != address || format != TextureFormat::IA8 || copy.width != width ||
++        copy.height != height || levels != 1)
++    {
++      continue;
++    }
++    if (copy.pending || copy.checked_epoch == g_texture_epoch)
++      return copy.texture;
++    const auto source = Core::System::GetInstance().GetMemory().GetSpanForAddress(address);
++    if (source.size() >= copy.size && Common::GetHash64(source.data(), copy.size, 0) == copy.hash)
++    {
++      copy.checked_epoch = g_texture_epoch;
++      return copy.texture;
++    }
++    copy.size = 0;  // the game wrote something else there
++  }
++  return nullptr;
 +}
 +
 +// Bring the rows the FPGA changed back into Dolphin's EFB.
@@ -4907,6 +6067,19 @@ index 0000000..737b87b
 +      dst[3 * x + 2] = u8(v >> 16);
 +    }
 +  }
++  static const bool no_depth = std::getenv("DOLPHIN_FPGA_NODEPTH") != nullptr;  // as it was, to compare
++  for (s32 y = no_depth ? bottom + 1 : top; y <= bottom; ++y)
++  {
++    CopyToStore(reinterpret_cast<u8*>(row), s_mem + DEPTH_OFF + size_t(y) * STRIDE, sizeof row);
++    u8* dst = EfbInterface::GetPixelPointer(0, u16(y), true);
++    for (u32 x = 0; x < EFB_WIDTH; ++x)
++    {
++      const u32 z = row[x];
++      dst[3 * x] = u8(z);
++      dst[3 * x + 1] = u8(z >> 8);
++      dst[3 * x + 2] = u8(z >> 16);
++    }
++  }
 +  s_dirty_top = EFB_HEIGHT;
 +  s_dirty_bottom = -1;
 +  s_down_us += std::chrono::duration_cast<std::chrono::microseconds>(
@@ -4917,7 +6090,7 @@ index 0000000..737b87b
 +static void Sync()
 +{
 +  Submit();
-+  WaitIdle();
++  WaitIdle(WAIT_SYNC);
 +  Download();
 +  ++s_syncs;
 +  Stats();
@@ -4925,10 +6098,10 @@ index 0000000..737b87b
 +}  // namespace Fpga
 diff --git a/Source/Core/VideoBackends/Software/FastRaster.inl b/Source/Core/VideoBackends/Software/FastRaster.inl
 new file mode 100644
-index 0000000..7f9cac0
+index 0000000..18a0a77
 --- /dev/null
 +++ b/Source/Core/VideoBackends/Software/FastRaster.inl
-@@ -0,0 +1,1974 @@
+@@ -0,0 +1,2022 @@
 +// MiSTer port: fast path for the software renderer. Included by Rasterizer.cpp.
 +//
 +// The reference path looks everything up again for every pixel. This one resolves the state once
@@ -4952,9 +6125,15 @@ index 0000000..7f9cac0
 +  u64 hash = 0;
 +  u32 checked_epoch = 0;
 +  u32 last_batch = 0;
++  // Where the FPGA finds the levels, valid as long as its area of the memory has not been started again
++  mutable u32 fpga_addr[11]{};
++  mutable u32 fpga_generation = 0;
++  u32 fixed_addr = 0;    // made by the FPGA itself: it is always here, and there are no pixels
++  bool changes = false;  // took the place of another picture
 +};
 +using TexKey = std::tuple<u32, u32, u32, u32>;  // address, size+format, levels, tlut
-+static std::map<TexKey, Texture> s_textures;
++static std::map<TexKey, std::shared_ptr<Texture>> s_textures;
++static std::shared_ptr<const Texture> s_last_texture;  // what GetTexture returned
 +static size_t s_texture_bytes;
 +static u32 s_batch;
 +static void Sync();
@@ -4968,10 +6147,19 @@ index 0000000..7f9cac0
 +namespace Fpga
 +{
 +static bool On();
++static std::shared_ptr<Texture> FindCopy(u32 address, TextureFormat format, s32 width, s32 height, u32 levels);
++static void FinishCopies(u32 begin, u32 end);
 +}
 +
 +constexpr size_t MAX_TEXTURE_BYTES = 24 * 1024 * 1024;
 +
++static u32 s_log_address = 0, s_log_batch = 0;
++static bool s_log_event = true;
++static std::chrono::steady_clock::time_point s_log_time;
++static double LogMs()
++{
++  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s_log_time).count();
++}
 +static const Texture* GetTexture(u32 texmap)
 +{
 +  const auto unit = bpmem.tex.GetUnit(texmap);
@@ -4986,28 +6174,46 @@ index 0000000..7f9cac0
 +  if (unit.texMode0.mipmap_filter != MipMode::None)
 +    num_levels = std::clamp<u32>(((unit.texMode1.max_lod + 0xf) >> 4) + 1, 1, 11);
 +
++  if (s_log_address != 0 && address == s_log_address)
++  {
++    std::fprintf(stderr, "COPY used after %u batches %.1f ms as %dx%d format %u\n", s_batch - s_log_batch, LogMs(), width, height, u32(format));
++    s_log_address = 0;
++  }
++  if (Fpga::On())
++  {
++    if (std::shared_ptr<Texture> copy = Fpga::FindCopy(address, format, width, height, num_levels))
++    {
++      s_last_texture = copy;
++      copy->last_batch = s_batch;
++      return copy.get();
++    }
++  }
 +  const bool paletted = IsColorIndexed(format);
 +  const u32 tlut_address = unit.texTlut.tmem_offset << 9;
 +  const TexKey key{address, u32(width) | u32(height) << 11 | u32(format) << 22, num_levels,
 +                   paletted ? tlut_address | u32(unit.texTlut.tlut_format.Value()) | 0x80000000 :
 +                              0};
 +
-+  Texture& tex = s_textures[key];
-+  tex.last_batch = s_batch;
++  std::shared_ptr<Texture>& entry = s_textures[key];
++  if (!entry)
++    entry = std::make_shared<Texture>();
++  s_last_texture = entry;
++  entry->last_batch = s_batch;
 +  const u32 epoch = g_texture_epoch;
-+  if (!tex.pixels.empty() && tex.checked_epoch == epoch)
-+    return &tex;
++  if (!entry->pixels.empty() && entry->checked_epoch == epoch)
++    return entry.get();
 +
 +  u32 source_size = 0, pixel_count = 0, read_size = 0;
 +  const int block_w = TexDecoder_GetBlockWidthInTexels(format);
 +  const int block_h = TexDecoder_GetBlockHeightInTexels(format);
 +  std::array<u32, 11> source_offset{};
++  std::array<Texture::Level, 11> levels{};
 +  for (u32 l = 0; l < num_levels; ++l)
 +  {
 +    const int lw = ((width - 1) >> l) + 1, lh = ((height - 1) >> l) + 1;
 +    const int ew = (lw + block_w - 1) / block_w * block_w;
 +    const int eh = (lh + block_h - 1) / block_h * block_h;
-+    tex.levels[l] = {pixel_count, u32(ew), u32(eh), lw, lh};
++    levels[l] = {pixel_count, u32(ew), u32(eh), lw, lh};
 +    source_offset[l] = source_size;
 +    read_size =
 +        std::max<u32>(read_size, source_size + TexDecoder_GetTextureSizeInBytes(ew, eh, format));
@@ -5017,14 +6223,16 @@ index 0000000..7f9cac0
 +                   1;
 +    pixel_count += ew * eh;
 +  }
-+  for (u32 l = num_levels; l < tex.levels.size(); ++l)
-+    tex.levels[l] = tex.levels[num_levels - 1];
++  for (u32 l = num_levels; l < levels.size(); ++l)
++    levels[l] = levels[num_levels - 1];
 +
 +  const auto source = Core::System::GetInstance().GetMemory().GetSpanForAddress(address);
 +  if (source.size() < read_size)
 +    return nullptr;
 +
 +  WaitForMemory(address, address + read_size);
++  if (Fpga::On())
++    Fpga::FinishCopies(address, address + read_size);
 +  u64 hash = Common::GetHash64(source.data(), read_size, 0);
 +  const std::span<u8> tlut = TexDecoder_GetTmemSpan(tlut_address);
 +  if (paletted)
@@ -5034,9 +6242,21 @@ index 0000000..7f9cac0
 +      return nullptr;
 +    hash ^= Common::GetHash64(tlut.data(), size, 0) * 0x9E3779B97F4A7C15ull;
 +  }
-+  tex.checked_epoch = epoch;
-+  if (!tex.pixels.empty() && tex.hash == hash)
-+    return &tex;
++  entry->checked_epoch = epoch;
++  if (!entry->pixels.empty() && entry->hash == hash)
++    return entry.get();
++  if (!entry->pixels.empty() && Fpga::On())
++  {
++    // Batches that are still to be drawn keep the old picture.
++    s_texture_bytes -= entry->pixels.size() * 4;
++    entry = std::make_shared<Texture>();
++    entry->last_batch = s_batch;
++    entry->checked_epoch = epoch;
++    entry->changes = true;
++    s_last_texture = entry;
++  }
++  Texture& tex = *entry;
++  tex.levels = levels;
 +  tex.hash = hash;
 +  if (!tex.pixels.empty() && !Fpga::On())
 +    Sync();  // triangles still waiting to be drawn may use the old picture
@@ -5056,19 +6276,19 @@ index 0000000..7f9cac0
 +
 +static void TrimTextures()
 +{
-+  if (s_texture_bytes > MAX_TEXTURE_BYTES)
++  if (s_texture_bytes > MAX_TEXTURE_BYTES && !Fpga::On())
 +    Sync();
 +  while (s_texture_bytes > MAX_TEXTURE_BYTES)
 +  {
 +    auto oldest = s_textures.end();
 +    for (auto it = s_textures.begin(); it != s_textures.end(); ++it)
 +    {
-+      if (oldest == s_textures.end() || it->second.last_batch < oldest->second.last_batch)
++      if (oldest == s_textures.end() || it->second->last_batch < oldest->second->last_batch)
 +        oldest = it;
 +    }
 +    if (oldest == s_textures.end())
 +      return;
-+    s_texture_bytes -= oldest->second.pixels.size() * 4;
++    s_texture_bytes -= oldest->second->pixels.size() * 4;
 +    s_textures.erase(oldest);
 +  }
 +}
@@ -6708,6 +7928,7 @@ index 0000000..7f9cac0
 +{
 +  if (Fpga::On())
 +  {
++    RenderThread::Drain();
 +    Fpga::Sync();
 +    return;
 +  }
@@ -7649,12 +8870,16 @@ index 0000000..7d42cf4
 +  ctx.drawn += vget_lane_u32(vpadd_u32(drawn, drawn), 0);
 +}
 diff --git a/Source/Core/VideoBackends/Software/Rasterizer.cpp b/Source/Core/VideoBackends/Software/Rasterizer.cpp
-index 2839e05..488713a 100644
+index 2839e05..aa6ff2e 100644
 --- a/Source/Core/VideoBackends/Software/Rasterizer.cpp
 +++ b/Source/Core/VideoBackends/Software/Rasterizer.cpp
-@@ -4,19 +4,42 @@
+@@ -3,23 +3,64 @@
+ 
  #include "VideoBackends/Software/Rasterizer.h"
  
++#include <dirent.h>
++#include <map>
++#include <string>
  #include <algorithm>
 +#include <array>
 +#include <atomic>
@@ -7666,6 +8891,7 @@ index 2839e05..488713a 100644
  #include <cstring>
 +#include <functional>
 +#include <map>
++#include <memory>
 +#include <mutex>
 +#include <string>
 +#include <thread>
@@ -7687,6 +8913,8 @@ index 2839e05..488713a 100644
  #include "VideoCommon/BPFunctions.h"
  #include "VideoCommon/BPMemory.h"
 +#include "VideoCommon/BoundingBox.h"
++#include "VideoCommon/AsyncPicture.h"
++#include "VideoCommon/Fifo.h"
  #include "VideoCommon/PerfQueryBase.h"
 +#include "VideoCommon/PixelShaderManager.h"
  #include "VideoCommon/Statistics.h"
@@ -7695,7 +8923,54 @@ index 2839e05..488713a 100644
  #include "VideoCommon/VideoCommon.h"
  #include "VideoCommon/XFMemory.h"
  
-@@ -146,6 +169,13 @@ void SetTevKonstColors()
++namespace Rasterizer
++{
++thread_local constinit BPMemory* g_bp = &bpmem;
++thread_local constinit XFMemory* g_xf = &xfmem;
++static BPMemory* const s_real_bp = &bpmem;
++static XFMemory* const s_real_xf = &xfmem;
++}
++
++// The thread that draws may be behind the one that reads the commands, so it has its own copy of the state.
++#define bpmem (*Rasterizer::g_bp)
++#define xfmem (*Rasterizer::g_xf)
++
+ namespace Rasterizer
+ {
+ static constexpr int BLOCK_SIZE = 2;
+@@ -95,15 +136,17 @@ struct Slope
+   }
+ };
+ 
+-static Slope ZSlope;
+-static Slope WSlope;
+-static Slope ColorSlopes[2][4];
+-static Slope TexSlopes[8][3];
++static thread_local Slope ZSlope;
++static thread_local bool s_z_slope_set = false;
++static thread_local Slope WSlope;
++static thread_local Slope ColorSlopes[2][4];
++static thread_local Slope TexSlopes[8][3];
+ 
+ static Tev tev;
+ static RasterBlock rasterBlock;
+ 
+-static std::vector<BPFunctions::ScissorRect> scissors;
++static std::vector<BPFunctions::ScissorRect> s_scissors;
++static thread_local constinit std::vector<BPFunctions::ScissorRect>* s_my_scissors = &s_scissors;
+ 
+ void Init()
+ {
+@@ -116,7 +159,7 @@ void ScissorChanged()
+ {
+   auto scissor_result = BPFunctions::ComputeScissorRects(bpmem.scissorTL, bpmem.scissorBR,
+                                                          bpmem.scissorOffset, xfmem.viewport);
+-  scissors = std::move(scissor_result.rectangles);
++  s_scissors = std::move(scissor_result.rectangles);
+ }
+ 
+ // Returns approximation of log2(f) in s28.4
+@@ -146,6 +189,13 @@ void SetTevKonstColors()
    tev.SetKonstColors();
  }
  
@@ -7709,47 +8984,76 @@ index 2839e05..488713a 100644
  static void Draw(s32 x, s32 y, s32 xi, s32 yi)
  {
    INCSTAT(g_stats.this_frame.rasterized_pixels);
-@@ -305,112 +335,163 @@ static void BuildBlock(s32 blockX, s32 blockY)
+@@ -305,112 +355,328 @@ static void BuildBlock(s32 blockX, s32 blockY)
    }
  }
  
 -void UpdateZSlope(const OutputVertexData* v0, const OutputVertexData* v1,
 -                  const OutputVertexData* v2, s32 x_off, s32 y_off)
-+void Sync()
++void LogCopy(u32 format, u32 pixel_format, s32 l, s32 t, s32 r, s32 b, bool half)
  {
 -  if (!bpmem.genMode.zfreeze)
--  {
--    const s32 X1 = iround(16.0f * (v0->screenPosition.x - x_off)) - 9;
--    const s32 Y1 = iround(16.0f * (v0->screenPosition.y - y_off)) - 9;
--    const SlopeContext ctx(v0, v1, v2, (X1 + 0xF) >> 4, (Y1 + 0xF) >> 4, x_off, y_off);
--    ZSlope = Slope(v0->screenPosition.z, v1->screenPosition.z, v2->screenPosition.z, ctx);
--  }
++  static const bool on = std::getenv("DOLPHIN_FPGA_COPYLOG") != nullptr;
++  if (!on)
++    return;
++  Fast::s_log_event = false;
++  g_gpu_event_log = [](const char* what) {
++    if (Fast::s_log_event)
++      return;
++    Fast::s_log_event = true;
++    std::fprintf(stderr, "COPY then first %s after %u batches %.1f ms\n", what, Fast::s_batch - Fast::s_log_batch,
++                 Fast::LogMs());
++  };
++  Fast::s_log_address = bpmem.copyTexDest << 5;
++  Fast::s_log_batch = Fast::s_batch;
++  std::fprintf(stderr, "COPY picture batch %u to %08x format %u from %u box %d,%d-%d,%d half %d clear %d\n", Fast::s_batch,
++               Fast::s_log_address, format, pixel_format, l, t, r, b, half, int(bpmem.triggerEFBCopy.clear));
++}
++
++void Sync()
++{
 +  Fast::Sync();
 +  Fast::ResolveAllLines();
- }
- 
--static void DrawTriangleFrontFace(const OutputVertexData* v0, const OutputVertexData* v1,
--                                  const OutputVertexData* v2,
--                                  const BPFunctions::ScissorRect& scissor)
++  Fast::s_log_time = std::chrono::steady_clock::now();
++}
++
 +void SyncForPicture(s32 top, s32 bottom)
- {
--  // The zslope should be updated now, even if the triangle is rejected by the scissor test, as
--  // zfreeze depends on it
--  UpdateZSlope(v0, v1, v2, scissor.x_off, scissor.y_off);
++{
 +  Fast::Sync();
 +  ResolvePicture(top, bottom);
 +}
- 
--  // adapted from http://devmaster.net/posts/6145/advanced-rasterization
++
 +void ResolvePicture(s32 top, s32 bottom)
 +{
 +  if (!Fast::s_low_res)
 +    return;
 +  for (s32 y = top & ~1; y < bottom; y += 2)
-+  {
+   {
+-    const s32 X1 = iround(16.0f * (v0->screenPosition.x - x_off)) - 9;
+-    const s32 Y1 = iround(16.0f * (v0->screenPosition.y - y_off)) - 9;
+-    const SlopeContext ctx(v0, v1, v2, (X1 + 0xF) >> 4, (Y1 + 0xF) >> 4, x_off, y_off);
+-    ZSlope = Slope(v0->screenPosition.z, v1->screenPosition.z, v2->screenPosition.z, ctx);
 +    if (y < top || Fast::s_line_pairs[u32(y) >> 1].detailed != 0)
 +      Fast::ResolveLines(y, Fast::ALL_TILES);
-+  }
+   }
+ }
+ 
+-static void DrawTriangleFrontFace(const OutputVertexData* v0, const OutputVertexData* v1,
+-                                  const OutputVertexData* v2,
+-                                  const BPFunctions::ScissorRect& scissor)
++bool LinesAreEqual(s32 y)
+ {
+-  // The zslope should be updated now, even if the triangle is rejected by the scissor test, as
+-  // zfreeze depends on it
+-  UpdateZSlope(v0, v1, v2, scissor.x_off, scissor.y_off);
++  return Fast::s_low_res && (y & 1) && Fast::s_line_pairs[u32(y) >> 1].detailed == 0;
++}
+ 
+-  // adapted from http://devmaster.net/posts/6145/advanced-rasterization
++void SyncForClear(s32 left, s32 right, s32 top, s32 bottom, bool everything)
++{
++  Fast::Sync();
++  ResolveClear(left, right, top, bottom, everything);
 +}
  
 -  // 28.4 fixed-point coordinates. rounded to nearest and adjusted to match hardware output
@@ -7757,24 +9061,6 @@ index 2839e05..488713a 100644
 -  const s32 Y1 = iround(16.0f * (v0->screenPosition.y - scissor.y_off)) - 9;
 -  const s32 Y2 = iround(16.0f * (v1->screenPosition.y - scissor.y_off)) - 9;
 -  const s32 Y3 = iround(16.0f * (v2->screenPosition.y - scissor.y_off)) - 9;
-+bool LinesAreEqual(s32 y)
-+{
-+  return Fast::s_low_res && (y & 1) && Fast::s_line_pairs[u32(y) >> 1].detailed == 0;
-+}
- 
--  const s32 X1 = iround(16.0f * (v0->screenPosition.x - scissor.x_off)) - 9;
--  const s32 X2 = iround(16.0f * (v1->screenPosition.x - scissor.x_off)) - 9;
--  const s32 X3 = iround(16.0f * (v2->screenPosition.x - scissor.x_off)) - 9;
-+void SyncForClear(s32 left, s32 right, s32 top, s32 bottom, bool everything)
-+{
-+  Fast::Sync();
-+  ResolveClear(left, right, top, bottom, everything);
-+}
- 
--  // Deltas
--  const s32 DX12 = X1 - X2;
--  const s32 DX23 = X2 - X3;
--  const s32 DX31 = X3 - X1;
 +bool ClearUpperLinesOnly(s32 left, s32 right, s32 top, s32 bottom, bool everything)
 +{
 +  if (!Fast::s_low_res || Fast::s_no_lazy || !everything || ((left | right) & 15) != 0 ||
@@ -7787,34 +9073,43 @@ index 2839e05..488713a 100644
 +  return true;
 +}
  
--  const s32 DY12 = Y1 - Y2;
--  const s32 DY23 = Y2 - Y3;
--  const s32 DY31 = Y3 - Y1;
+-  const s32 X1 = iround(16.0f * (v0->screenPosition.x - scissor.x_off)) - 9;
+-  const s32 X2 = iround(16.0f * (v1->screenPosition.x - scissor.x_off)) - 9;
+-  const s32 X3 = iround(16.0f * (v2->screenPosition.x - scissor.x_off)) - 9;
 +bool FpgaClear(s32 left, s32 right, s32 top, s32 bottom, u32 color, u32 depth, bool color_on,
 +               bool depth_on)
 +{
 +  if (!Fast::Fpga::On())
 +    return false;
-+  Fast::Fpga::Clear(left, right, top, bottom, color, depth, color_on, depth_on);
++  if (RenderThread::Active())
++    RenderThread::Clear(left, right, top, bottom, color, depth, color_on, depth_on);
++  else
++    Fast::Fpga::Clear(left, right, top, bottom, color, depth, color_on, depth_on);
 +  return true;
 +}
  
--  // Fixed-point deltas
--  const s32 FDX12 = DX12 * 16;
--  const s32 FDX23 = DX23 * 16;
--  const s32 FDX31 = DX31 * 16;
+-  // Deltas
+-  const s32 DX12 = X1 - X2;
+-  const s32 DX23 = X2 - X3;
+-  const s32 DX31 = X3 - X1;
 +bool FpgaPicture(s32 left, s32 top, s32 right, s32 bottom)
 +{
 +  if (!Fast::Fpga::On())
 +    return false;
++  RenderThread::Choose();
 +  if (right > left && bottom > top)
-+    Fast::Fpga::Picture(left, top, right, bottom);
++  {
++    if (RenderThread::Active())
++      RenderThread::Picture(left, top, right, bottom);
++    else
++      Fast::Fpga::Picture(left, top, right, bottom);
++  }
 +  return true;
 +}
  
--  const s32 FDY12 = DY12 * 16;
--  const s32 FDY23 = DY23 * 16;
--  const s32 FDY31 = DY31 * 16;
+-  const s32 DY12 = Y1 - Y2;
+-  const s32 DY23 = Y2 - Y3;
+-  const s32 DY31 = Y3 - Y1;
 +bool HasBackground()
 +{
 +  static const bool enabled = !std::getenv("DOLPHIN_SW_NO_ASYNC") && !std::getenv("DOLPHIN_SW_VERIFY") &&
@@ -7823,30 +9118,28 @@ index 2839e05..488713a 100644
 +  return enabled;
 +}
  
--  // Bounding rectangle
--  s32 minx = (std::min(std::min(X1, X2), X3) + 0xF) >> 4;
--  s32 maxx = (std::max(std::max(X1, X2), X3) + 0xF) >> 4;
--  s32 miny = (std::min(std::min(Y1, Y2), Y3) + 0xF) >> 4;
--  s32 maxy = (std::max(std::max(Y1, Y2), Y3) + 0xF) >> 4;
+-  // Fixed-point deltas
+-  const s32 FDX12 = DX12 * 16;
+-  const s32 FDX23 = DX23 * 16;
+-  const s32 FDX31 = DX31 * 16;
 +u32 InBackground(std::function<void()> job)
 +{
 +  return Fast::GetPainter().PushJob(std::move(job));
 +}
  
--  // scissor
--  ASSERT(scissor.rect.left >= 0);
--  ASSERT(scissor.rect.right <= static_cast<int>(EFB_WIDTH));
--  ASSERT(scissor.rect.top >= 0);
--  ASSERT(scissor.rect.bottom <= static_cast<int>(EFB_HEIGHT));
+-  const s32 FDY12 = DY12 * 16;
+-  const s32 FDY23 = DY23 * 16;
+-  const s32 FDY31 = DY31 * 16;
 +void WaitForBackground(u32 number)
 +{
 +  Fast::GetPainter().WaitFor(number);
 +}
  
--  minx = std::max(minx, scissor.rect.left);
--  maxx = std::min(maxx, scissor.rect.right);
--  miny = std::max(miny, scissor.rect.top);
--  maxy = std::min(maxy, scissor.rect.bottom);
+-  // Bounding rectangle
+-  s32 minx = (std::min(std::min(X1, X2), X3) + 0xF) >> 4;
+-  s32 maxx = (std::max(std::max(X1, X2), X3) + 0xF) >> 4;
+-  s32 miny = (std::min(std::min(Y1, Y2), Y3) + 0xF) >> 4;
+-  s32 maxy = (std::max(std::max(Y1, Y2), Y3) + 0xF) >> 4;
 +void AddPendingMemory(u32 begin, u32 end, u32 number)
 +{
 +  for (auto& range : Fast::s_pending_memory)
@@ -7861,45 +9154,189 @@ index 2839e05..488713a 100644
 +  Fast::s_pending_memory = {};
 +}
  
--  if (minx >= maxx || miny >= maxy)
+-  // scissor
+-  ASSERT(scissor.rect.left >= 0);
+-  ASSERT(scissor.rect.right <= static_cast<int>(EFB_WIDTH));
+-  ASSERT(scissor.rect.top >= 0);
+-  ASSERT(scissor.rect.bottom <= static_cast<int>(EFB_HEIGHT));
 +void ResolveClear(s32 left, s32 right, s32 top, s32 bottom, bool everything)
 +{
 +  if (!Fast::s_low_res)
-     return;
--
--  // Set up the remaining slopes
--  const SlopeContext ctx(v0, v1, v2, (X1 + 0xF) >> 4, (Y1 + 0xF) >> 4, scissor.x_off,
--                         scissor.y_off);
--
--  float w[3] = {1.0f / v0->projectedPosition.w, 1.0f / v1->projectedPosition.w,
--                1.0f / v2->projectedPosition.w};
--  WSlope = Slope(w[0], w[1], w[2], ctx);
--
--  for (unsigned int i = 0; i < bpmem.genMode.numcolchans; i++)
++    return;
 +  // Whole tiles that are about to be replaced need no care.
 +  const s32 first = (left + 15) >> 4, last = right >> 4;
 +  const u64 whole =
 +      everything && last > first ? Fast::TileBits(first << 4, last << 4) : 0;
 +  for (s32 y = top & ~1; y < bottom; y += 2)
-   {
--    for (int comp = 0; comp < 4; comp++)
--      ColorSlopes[i][comp] = Slope(v0->color[i][comp], v1->color[i][comp], v2->color[i][comp], ctx);
++  {
 +    Fast::LinePair& pair = Fast::s_line_pairs[u32(y) >> 1];
 +    const u64 replaced = y >= top && y + 2 <= bottom ? whole : 0;
 +    Fast::ResolveLines(y, Fast::ALL_TILES & ~replaced);
 +    pair.stale &= ~replaced;
 +    pair.detailed &= ~replaced;
 +    pair.detailed |= Fast::TileBits(left, right) & ~replaced;
-   }
++  }
 +}
  
--  for (unsigned int i = 0; i < bpmem.genMode.numtexgens; i++)
+-  minx = std::max(minx, scissor.rect.left);
+-  maxx = std::min(maxx, scissor.rect.right);
+-  miny = std::max(miny, scissor.rect.top);
+-  maxy = std::min(maxy, scissor.rect.bottom);
 +void EndBatch()
 +{
 +  Fast::EndBatch();
 +}
+ 
+-  if (minx >= maxx || miny >= maxy)
+-    return;
++static Slope s_slot_z[SPLIT_SLOTS];
++static bool s_slot_z_set[SPLIT_SLOTS];
+ 
+-  // Set up the remaining slopes
+-  const SlopeContext ctx(v0, v1, v2, (X1 + 0xF) >> 4, (Y1 + 0xF) >> 4, scissor.x_off,
+-                         scissor.y_off);
++void SplitHelper(bool on)
++{
++  Fast::Fpga::s_helper = on;
++}
+ 
+-  float w[3] = {1.0f / v0->projectedPosition.w, 1.0f / v1->projectedPosition.w,
+-                1.0f / v2->projectedPosition.w};
+-  WSlope = Slope(w[0], w[1], w[2], ctx);
++// The registers a job was handed over with
++struct State
++{
++  BPMemory bp;
++  XFMemory xf;
++  std::vector<BPFunctions::ScissorRect> scissors;
++  Fast::Fpga::Batch batch;
++  Slope z;
++  bool z_set;
++};
++static State s_states[JOBS];
++static Slope s_last_z;           // after the last job
++static bool s_z_changed = true;  // the graphics thread's own ZSlope is newer
+ 
+-  for (unsigned int i = 0; i < bpmem.genMode.numcolchans; i++)
+-  {
+-    for (int comp = 0; comp < 4; comp++)
+-      ColorSlopes[i][comp] = Slope(v0->color[i][comp], v1->color[i][comp], v2->color[i][comp], ctx);
+-  }
++bool UsesFpga()
++{
++  return Fast::Fpga::On();
++}
+ 
+-  for (unsigned int i = 0; i < bpmem.genMode.numtexgens; i++)
++bool CanSplit()
++{
++  static const bool record = std::getenv("DOLPHIN_FPGA_CAP") != nullptr;
++  return !record && !bpmem.genMode.zfreeze;
++}
 +
-+static bool s_z_slope_expected = false;
++void SaveState(u32 job)
++{
++  State& S = s_states[job];
++  std::memcpy(static_cast<void*>(&S.bp), static_cast<const void*>(g_bp), sizeof S.bp);
++  std::memcpy(static_cast<void*>(&S.xf), static_cast<const void*>(g_xf), sizeof S.xf);
++  S.scissors = s_scissors;
++  Fast::Fpga::SetupPasses(S.batch);
++  S.z_set = s_z_changed;
++  S.z = ZSlope;
++  s_z_changed = false;
++}
++
++void EnterState(u32 job)
++{
++  g_bp = &s_states[job].bp;
++  g_xf = &s_states[job].xf;
++  s_my_scissors = &s_states[job].scissors;
++}
++
++void LeaveState()
++{
++  g_bp = s_real_bp;
++  g_xf = s_real_xf;
++  s_my_scissors = &s_scissors;
++}
++
++void BeginJob(u32 job)
++{
++  EnterState(job);
++  if (s_states[job].z_set)
++    ZSlope = s_states[job].z;
++  Fast::Fpga::s_cur = &s_states[job].batch;
++}
++
++void EndJob()
++{
++  s_last_z = ZSlope;
++  Fast::Fpga::s_cur = &Fast::Fpga::s_now;
++}
++
++void GraphicsThreadDraws()
++{
++  if (!s_z_changed)
++    ZSlope = s_last_z;
++  s_z_changed = true;
++}
++
++bool PumpFpga()
++{
++  using namespace Fast::Fpga;
++  if (s_q_head != s_q_tail)
++    Pump();
++  return s_q_head != s_q_tail;
++}
++
++void DoClear(s32 left, s32 right, s32 top, s32 bottom, u32 color, u32 depth, bool color_on, bool depth_on)
++{
++  Fast::Fpga::Clear(left, right, top, bottom, color, depth, color_on, depth_on);
++}
++
++void DoCopyDepth(u32 slot, u32 number, s32 width, s32 height)
++{
++  Fast::Fpga::CopyDepth(slot, number, width, height);
++}
++
++void UseFpgaCopies()
++{
++  AsyncPicture::s_copy_texture = [](u32 address, u32 stride, const MathUtil::Rectangle<int>& rect, u32 copy_format,
++                                    u32 pixel_format, bool half) {
++    return Fast::Fpga::StartCopy(address, stride, rect, copy_format, pixel_format, half);
++  };
++  AsyncPicture::s_finish_copies = [] { Fast::Fpga::FinishCopies(0, ~0u); };
++}
++
++void DoPicture(s32 left, s32 top, s32 right, s32 bottom)
++{
++  Fast::Fpga::Picture(left, top, right, bottom);
++}
++
++void SplitStart(u32 slot)
++{
++  s_z_slope_set = false;
++  Fast::Fpga::SplitStart(slot);
++}
++
++void SplitStop()
++{
++  const u32 slot = Fast::Fpga::SplitStop();
++  s_slot_z[slot] = ZSlope;
++  s_slot_z_set[slot] = s_z_slope_set;
++}
++
++bool SplitAdd(u32 slot)
++{
++  if (!Fast::Fpga::SplitAdd(slot))
++    return false;
++  // A later batch can ask for the depth slope of the last triangle.
++  if (s_slot_z_set[slot])
++    ZSlope = s_slot_z[slot];
++  return true;
++}
++
++static thread_local bool s_z_slope_expected = false;
 +void ExpectZSlope()
 +{
 +  s_z_slope_expected = true;
@@ -7921,6 +9358,7 @@ index 2839e05..488713a 100644
 -        Slope(v0->texCoords[i].y * w[0], v1->texCoords[i].y * w[1], v2->texCoords[i].y * w[2], ctx);
 -    TexSlopes[i][2] =
 -        Slope(v0->texCoords[i].z * w[0], v1->texCoords[i].z * w[1], v2->texCoords[i].z * w[2], ctx);
++    s_z_slope_set = true;
 +    const s32 X1 = iround(16.0f * (v0->screenPosition.x - x_off)) - 9;
 +    const s32 Y1 = iround(16.0f * (v0->screenPosition.y - y_off)) - 9;
 +    const SlopeContext ctx(v0, v1, v2, (X1 + 0xF) >> 4, (Y1 + 0xF) >> 4, x_off, y_off);
@@ -7956,7 +9394,7 @@ index 2839e05..488713a 100644
  
    // Start in corner of 2x2 block
    s32 block_minx = minx & ~(BLOCK_SIZE - 1);
-@@ -503,6 +584,139 @@ static void DrawTriangleFrontFace(const OutputVertexData* v0, const OutputVertex
+@@ -503,12 +769,145 @@ static void DrawTriangleFrontFace(const OutputVertexData* v0, const OutputVertex
    }
  }
  
@@ -8096,11 +9534,18 @@ index 2839e05..488713a 100644
  void DrawTriangleFrontFace(const OutputVertexData* v0, const OutputVertexData* v1,
                             const OutputVertexData* v2)
  {
+   INCSTAT(g_stats.this_frame.num_triangles_drawn);
+ 
+-  for (const auto& scissor : scissors)
++  for (const auto& scissor : *s_my_scissors)
+     DrawTriangleFrontFace(v0, v1, v2, scissor);
+ }
+ }  // namespace Rasterizer
 diff --git a/Source/Core/VideoBackends/Software/Rasterizer.h b/Source/Core/VideoBackends/Software/Rasterizer.h
-index d9cd4a6..c69b8ba 100644
+index d9cd4a6..f4b3f5e 100644
 --- a/Source/Core/VideoBackends/Software/Rasterizer.h
 +++ b/Source/Core/VideoBackends/Software/Rasterizer.h
-@@ -3,6 +3,8 @@
+@@ -3,14 +3,52 @@
  
  #pragma once
  
@@ -8109,7 +9554,10 @@ index d9cd4a6..c69b8ba 100644
  #include "Common/CommonTypes.h"
  
  struct OutputVertexData;
-@@ -11,6 +13,39 @@ namespace Rasterizer
++struct BPMemory;
++struct XFMemory;
+ 
+ namespace Rasterizer
  {
  void Init();
  void ScissorChanged();
@@ -8120,6 +9568,7 @@ index d9cd4a6..c69b8ba 100644
 +// the performance counters, has to wait for it first.
 +void Sync();
 +// The same, but only for lines from top to bottom, and without filling in lines that are equal.
++void LogCopy(u32 format, u32 pixel_format, s32 l, s32 t, s32 r, s32 b, bool half);
 +void SyncForPicture(s32 top, s32 bottom);
 +// Whether this line is the same as the one above it. If so it may not have been filled in.
 +bool LinesAreEqual(s32 y);
@@ -8149,6 +9598,57 @@ index d9cd4a6..c69b8ba 100644
  
  void UpdateZSlope(const OutputVertexData* v0, const OutputVertexData* v1,
                    const OutputVertexData* v2, s32 x_off, s32 y_off);
+@@ -19,6 +57,32 @@ void DrawTriangleFrontFace(const OutputVertexData* v0, const OutputVertexData* v
+ 
+ void SetTevKonstColors();
+ 
++// Working out a batch's triangles on two threads, for the FPGA. The batch is cut into chunks; each thread
++// draws chunks between SplitStart and SplitStop, and the graphics thread puts them into the draw lists in order.
++constexpr u32 SPLIT_SLOTS = 8;
++void SplitHelper(bool on);   // the calling thread only helps: it never submits lists
++void SplitStart(u32 slot);   // this thread's triangles go to that slot from now on
++void SplitStop();
++bool SplitAdd(u32 slot);     // false: nothing was added, draw the chunk again without a slot
++
++// Drawing behind the graphics thread's back, for the FPGA: each batch takes a copy of the state it needs along.
++extern thread_local constinit BPMemory* g_bp;
++extern thread_local constinit XFMemory* g_xf;
++constexpr u32 JOBS = 64;
++bool UsesFpga();
++bool CanSplit();
++void SaveState(u32 job);   // graphics thread: what the registers say now
++void EnterState(u32 job);  // this thread works on that job from now on
++void LeaveState();
++void BeginJob(u32 job);    // drawing thread, around a batch
++void EndJob();
++void GraphicsThreadDraws();  // after RenderThread::Drain, before drawing without a job
++bool PumpFpga();           // true: call again soon
++void DoClear(s32 left, s32 right, s32 top, s32 bottom, u32 color, u32 depth, bool color_on, bool depth_on);
++void DoPicture(s32 left, s32 top, s32 right, s32 bottom);
++void DoCopyDepth(u32 slot, u32 number, s32 width, s32 height);
++void UseFpgaCopies();
++
+ struct RasterBlockPixel
+ {
+   float InvW;
+@@ -34,3 +98,17 @@ struct RasterBlock
+   bool TextureLinear[16];
+ };
+ }  // namespace Rasterizer
++
++// The thread that turns batches into draw lists (SWVertexLoader.cpp)
++namespace RenderThread
++{
++bool Active();
++void Clear(s32 left, s32 right, s32 top, s32 bottom, u32 color, u32 depth, bool color_on, bool depth_on);
++void Picture(s32 left, s32 top, s32 right, s32 bottom);
++void CopyDepth(u32 slot, u32 number, s32 width, s32 height);
++void HelpOrYield();
++void Choose();
++void Drain();  // everything handed over is drawn, and the FPGA's lists belong to the caller until the next hand-over
++bool OwnsLists();
++extern u64 g_full_us, g_drain_us, g_idle_us, g_helped;
++}  // namespace RenderThread
 diff --git a/Source/Core/VideoBackends/Software/SWEfbInterface.cpp b/Source/Core/VideoBackends/Software/SWEfbInterface.cpp
 index 9dbc83c..687bad4 100644
 --- a/Source/Core/VideoBackends/Software/SWEfbInterface.cpp
@@ -9288,17 +10788,25 @@ index 89f5fa1..c5384c7 100644
              u32 layer) override;
  
 diff --git a/Source/Core/VideoBackends/Software/SWVertexLoader.cpp b/Source/Core/VideoBackends/Software/SWVertexLoader.cpp
-index 8759de5..1768d51 100644
+index 8759de5..c70493b 100644
 --- a/Source/Core/VideoBackends/Software/SWVertexLoader.cpp
 +++ b/Source/Core/VideoBackends/Software/SWVertexLoader.cpp
-@@ -4,18 +4,24 @@
+@@ -3,19 +3,33 @@
+ 
  #include "VideoBackends/Software/SWVertexLoader.h"
  
++#include <algorithm>
++#include <atomic>
++#include <condition_variable>
++#include <chrono>
  #include <cstddef>
 +#include <cstdio>
 +#include <cstdlib>
 +#include <cstring>
++#include <functional>
  #include <limits>
++#include <mutex>
++#include <thread>
 +#include <vector>
  
  #include "Common/Assert.h"
@@ -9312,11 +10820,23 @@ index 8759de5..1768d51 100644
  #include "VideoBackends/Software/Tev.h"
  #include "VideoBackends/Software/TransformUnit.h"
  
++#include "VideoCommon/Fifo.h"
 +#include "VideoCommon/BPMemory.h"
  #include "VideoCommon/BoundingBox.h"
  #include "VideoCommon/CPMemory.h"
  #include "VideoCommon/DataReader.h"
-@@ -64,6 +70,16 @@ void SWVertexLoader::DrawCurrentBatch(u32 base_index, u32 num_indices, u32 base_
+@@ -27,6 +41,10 @@
+ #include "VideoCommon/VideoConfig.h"
+ #include "VideoCommon/XFMemory.h"
+ 
++// The thread that draws may be behind the one that reads the commands, so it has its own copy of the state.
++#define bpmem (*Rasterizer::g_bp)
++#define xfmem (*Rasterizer::g_xf)
++
+ SWVertexLoader::SWVertexLoader() = default;
+ 
+ SWVertexLoader::~SWVertexLoader() = default;
+@@ -64,7 +82,19 @@ void SWVertexLoader::DrawCurrentBatch(u32 base_index, u32 num_indices, u32 base_
  
    m_setup_unit.Init(primitive_type);
    Rasterizer::SetTevKonstColors();
@@ -9331,9 +10851,12 @@ index 8759de5..1768d51 100644
 +    return;
 +  }
  
++  RenderThread::Drain();
++  Rasterizer::GraphicsThreadDraws();
    for (u32 i = 0; i < m_index_generator.GetIndexLen(); i++)
    {
-@@ -87,6 +103,7 @@ void SWVertexLoader::DrawCurrentBatch(u32 base_index, u32 num_indices, u32 base_
+     const u16 index = m_cpu_index_buffer[i];
+@@ -87,6 +117,7 @@ void SWVertexLoader::DrawCurrentBatch(u32 base_index, u32 num_indices, u32 base_
      INCSTAT(g_stats.this_frame.num_vertices_loaded);
    }
  
@@ -9341,7 +10864,7 @@ index 8759de5..1768d51 100644
    INCSTAT(g_stats.this_frame.num_drawn_objects);
  }
  
-@@ -243,3 +260,241 @@ void SWVertexLoader::ParseVertex(const PortableVertexDeclaration& vdec, int inde
+@@ -243,3 +274,663 @@ void SWVertexLoader::ParseVertex(const PortableVertexDeclaration& vdec, int inde
  
    ReadVertexAttribute<u8>(&m_vertex.posMtx, src, vdec.posmtx, 0, 1, false);
  }
@@ -9360,9 +10883,15 @@ index 8759de5..1768d51 100644
 +
 +void ReadFloats(float* dst, const u8* src, const AttributeFormat& format, int count)
 +{
++  const u8* const from = src + format.offset;
++  const int there = std::min(format.components, count);
 +  for (int i = 0; i < count; ++i)
-+    dst[i] = 0.0f;
-+  std::memcpy(dst, src + format.offset, std::min(format.components, count) * sizeof(float));
++  {
++    u32 word = 0;
++    if (i < there)
++      std::memcpy(&word, from + i * 4, 4);
++    std::memcpy(&dst[i], &word, 4);
++  }
 +}
 +
 +bool IsFloat(const AttributeFormat& format)
@@ -9397,76 +10926,139 @@ index 8759de5..1768d51 100644
 +}
 +}  // namespace
 +
-+void SWVertexLoader::DrawTriangles()
++namespace
 +{
-+  static std::vector<CachedVertex> cache;
-+  static u32 batch = 0;
-+  static const bool verify = std::getenv("DOLPHIN_SW_VERIFY") != nullptr;
-+  if (++batch == 0)
++// What a thread needs for working out vertices
++struct Worker
++{
++  std::vector<CachedVertex> cache;
++  InputVertexData vertex;
++};
++Worker s_workers[2];  // the graphics thread's, and the helper's
++
++// Big batches are cut into chunks, so that a thread that would only wait can take some of them.
++class Helper
++{
++public:
++  static constexpr u32 CHUNK = 32;  // triangles
++
++  // draw(worker, chunk) works out one chunk. Runs all of them and puts them into the lists in order.
++  void Run(u32 job, u32 chunks, const std::function<void(Worker&, u32)>& draw)
 +  {
-+    cache.clear();
-+    batch = 1;
++    m_job = job;
++    for (auto& d : m_done)
++      d.store(NONE, std::memory_order_relaxed);
++    m_added.store(0);
++    m_next.store(0);
++    m_chunks = chunks;
++    m_draw = &draw;
++    m_open.store(true);
++    for (u32 added = 0; added < chunks;)
++    {
++      const u32 slot = added % Rasterizer::SPLIT_SLOTS;
++      if (m_done[slot].load(std::memory_order_acquire) == added)
++      {
++        if (!Rasterizer::SplitAdd(slot))
++          draw(s_workers[0], added);
++        m_added.store(++added, std::memory_order_release);
++        continue;
++      }
++      u32 mine = m_next.load();
++      if (mine == added && m_next.compare_exchange_strong(mine, mine + 1))
++      {
++        draw(s_workers[0], mine);  // its turn: straight into the list
++        m_added.store(++added, std::memory_order_release);
++        continue;
++      }
++      if (!Take(s_workers[0]))
++        std::this_thread::yield();
++    }
++    m_open.store(false);
++    while (m_active.load())
++      std::this_thread::yield();
 +  }
 +
-+  const PortableVertexDeclaration& vdec =
-+      VertexLoaderManager::GetCurrentVertexFormat()->GetVertexDeclaration();
-+  const u8* const base = m_cpu_vertex_buffer.data();
-+  const u32 stride = vdec.stride;
++  // Another thread: work out a chunk of whatever is running, if there is one.
++  bool Help()
++  {
++    if (!m_open.load())
++      return false;
++    m_active.store(true);
++    bool did = false;
++    if (m_open.load())
++    {
++      Rasterizer::EnterState(m_job);
++      Rasterizer::SplitHelper(true);
++      did = Take(s_workers[1]);
++      Rasterizer::SplitHelper(false);
++      Rasterizer::LeaveState();
++    }
++    m_active.store(false);
++    return did;
++  }
++
++private:
++  static constexpr u32 NONE = ~0u;
++
++  // Work out the next chunk, if there is one and its slot is free.
++  bool Take(Worker& worker)
++  {
++    u32 chunk = m_next.load();
++    if (chunk >= m_chunks || chunk >= m_added.load(std::memory_order_acquire) + Rasterizer::SPLIT_SLOTS)
++      return false;
++    if (!m_next.compare_exchange_strong(chunk, chunk + 1))
++      return true;
++    const u32 slot = chunk % Rasterizer::SPLIT_SLOTS;
++    Rasterizer::SplitStart(slot);
++    (*m_draw)(worker, chunk);
++    Rasterizer::SplitStop();
++    m_done[slot].store(chunk, std::memory_order_release);
++    return true;
++  }
++
++  std::atomic<bool> m_open{false}, m_active{false};
++  u32 m_job = 0, m_chunks = 0;
++  const std::function<void(Worker&, u32)>* m_draw = nullptr;
++  std::atomic<u32> m_next{0}, m_added{0};
++  std::atomic<u32> m_done[Rasterizer::SPLIT_SLOTS];
++};
++
++struct BatchInput
++{
++  const PortableVertexDeclaration& vdec;
++  const u8* base;
++  const u16* indices;
++  u32 count;
++  u32 batch;
++  const InputVertexData& defaults;  // with what a vertex does not supply itself
++  bool simple, verify;
++  std::function<InputVertexData(u32)> parse;  // for the ones that are not simple
++};
++
++void DrawBatch(const BatchInput& input, Helper* help, u32 job)
++{
++  const PortableVertexDeclaration& vdec = input.vdec;
++  const u8* const base = input.base;
++  const u32 stride = vdec.stride, count = input.count, batch = input.batch;
++  const u16* const indices = input.indices;
++  const bool simple = input.simple, verify = input.verify;
 +  const TransformUnit::BatchNeeds needs = TransformUnit::GetBatchNeeds();
 +
-+  // Dolphin's own vertex loaders always produce floats and byte colours.
-+  bool simple = vdec.position.enable && vdec.position.type == ComponentFormat::Float &&
-+                (!vdec.posmtx.enable || vdec.posmtx.type == ComponentFormat::UByte);
-+  for (const auto& format : vdec.normals)
-+    simple = simple && IsFloat(format);
-+  for (const auto& format : vdec.texcoords)
-+    simple = simple && IsFloat(format);
-+  for (const auto& format : vdec.colors)
-+  {
-+    simple = simple && (!format.enable ||
-+                        (format.type == ComponentFormat::UByte && format.components == 4));
-+  }
-+
-+  // Everything a vertex does not supply itself is the same for the whole batch.
-+  memset(static_cast<void*>(&m_vertex), 0, sizeof(m_vertex));
-+  SetFormat();
-+  const InputVertexData defaults = m_vertex;
-+  if (simple)
-+  {
-+    const auto& constants = Core::System::GetInstance().GetVertexShaderManager().constants;
-+    const auto set = [](Common::Vec3& to, const auto& from) {
-+      to = Common::Vec3(from[0], from[1], from[2]);
-+    };
-+    set(m_vertex.normal[0], constants.cached_normal);
-+    set(m_vertex.normal[1], constants.cached_tangent);
-+    set(m_vertex.normal[2], constants.cached_binormal);
-+    DataReader src(const_cast<u8*>(base), const_cast<u8*>(base) + m_cpu_vertex_buffer.size());
-+    ParseColorAttributes(&m_vertex, src, vdec);
-+  }
-+
-+  const u16* const indices = m_cpu_index_buffer.data();
-+  const u32 count = m_index_generator.GetIndexLen();
-+
-+  const auto get_position = [&](u32 index) -> CachedVertex* {
-+    if (index >= cache.size())
-+      return nullptr;
-+    CachedVertex& v = cache[index];
++  const auto get_position = [&](Worker& worker, u32 index) -> CachedVertex* {
++    CachedVertex& v = worker.cache[index];
 +    if (v.batch == batch)
 +      return &v;
 +    v.batch = batch;
 +    v.complete = false;
-+    InputVertexData& in = m_vertex;
++    if (!simple)
++      worker.vertex = input.parse(index);
++    InputVertexData& in = worker.vertex;
 +    if (simple)
 +    {
 +      const u8* const src = base + index * stride;
 +      ReadFloats(&in.position.x, src, vdec.position, 3);
 +      if (vdec.posmtx.enable)
 +        in.posMtx = src[vdec.posmtx.offset];
-+    }
-+    else
-+    {
-+      m_vertex = defaults;
-+      ParseVertex(vdec, index);
 +    }
 +    v.position = in.position;
 +    v.pos_mtx = in.posMtx;
@@ -9475,11 +11067,13 @@ index 8759de5..1768d51 100644
 +    return &v;
 +  };
 +
-+  const auto complete = [&](u32 index, CachedVertex& v) {
++  const auto complete = [&](Worker& worker, u32 index, CachedVertex& v) {
 +    if (v.complete)
 +      return;
 +    v.complete = true;
-+    InputVertexData& in = m_vertex;
++    if (!simple)
++      worker.vertex = input.parse(index);
++    InputVertexData& in = worker.vertex;
 +    if (simple)
 +    {
 +      const u8* const src = base + index * stride;
@@ -9520,11 +11114,6 @@ index 8759de5..1768d51 100644
 +        }
 +      }
 +    }
-+    else
-+    {
-+      m_vertex = defaults;
-+      ParseVertex(vdec, index);
-+    }
 +    if (needs.bump_normals)
 +      TransformUnit::TransformNormal(&in, &v.out);
 +    else if (needs.normal)
@@ -9542,46 +11131,402 @@ index 8759de5..1768d51 100644
 +  u32 highest = 0;
 +  for (u32 i = 0; i < count; ++i)
 +    highest = std::max<u32>(highest, indices[i]);
-+  if (highest >= cache.size())
-+    cache.resize(highest + 1);
++  const u32 triangles = count / 3;
++  const bool split = help && triangles >= 3 * Helper::CHUNK && Rasterizer::CanSplit();
++  for (Worker& worker : s_workers)
++  {
++    if (highest >= worker.cache.size())
++      worker.cache.resize(highest + 1);
++    worker.vertex = input.defaults;
++    if (!split)
++      break;
++  }
 +
 +  const CullMode cull = bpmem.genMode.cull_mode;
 +  const bool cull_front = cull == CullMode::Back || cull == CullMode::All;
 +  const bool cull_back = cull == CullMode::Front || cull == CullMode::All;
-+  OutputVertexData* culled[3]{};
 +
-+  for (u32 i = 0; i + 3 <= count; i += 3)
-+  {
-+    CachedVertex* v[3];
-+    for (u32 j = 0; j < 3; ++j)
-+      v[j] = get_position(indices[i + j]);
-+    if (v[0]->clip_mask & v[1]->clip_mask & v[2]->clip_mask)
-+      continue;
-+    const bool backface = Clipper::IsBackface(&v[0]->out, &v[1]->out, &v[2]->out);
-+    if (backface ? cull_back : cull_front)
++  const auto draw = [&](Worker& worker, u32 first, u32 last) {
++    const OutputVertexData* culled[3]{};
++    for (u32 i = first * 3; i < last * 3; i += 3)
 +    {
-+      // Only the last culled triangle can matter, for a later batch that freezes the Z slope.
-+      culled[0] = &v[0]->out;
-+      culled[1] = &v[backface ? 2 : 1]->out;
-+      culled[2] = &v[backface ? 1 : 2]->out;
-+      Rasterizer::ExpectZSlope();
++      // The vertices were written by another thread, so they are far away: ask for them a few triangles early.
++      if (i + 14 < count)
++      {
++        for (u32 j = 12; j < 15; ++j)
++          __builtin_prefetch(base + indices[i + j] * stride);
++      }
++      CachedVertex* v[3];
++      for (u32 j = 0; j < 3; ++j)
++        v[j] = get_position(worker, indices[i + j]);
++      if (v[0]->clip_mask & v[1]->clip_mask & v[2]->clip_mask)
++        continue;
++      const bool backface = Clipper::IsBackface(&v[0]->out, &v[1]->out, &v[2]->out);
++      if (backface ? cull_back : cull_front)
++      {
++        // Only the last culled triangle can matter, for a later batch that freezes the Z slope.
++        culled[0] = &v[0]->out;
++        culled[1] = &v[backface ? 2 : 1]->out;
++        culled[2] = &v[backface ? 1 : 2]->out;
++        Rasterizer::ExpectZSlope();
++        continue;
++      }
++      for (u32 j = 0; j < 3; ++j)
++        complete(worker, indices[i + j], *v[j]);
++      Clipper::ProcessVisibleTriangle(
++          &v[0]->out, &v[1]->out, &v[2]->out, backface,
++          (v[0]->clip_mask | v[1]->clip_mask | v[2]->clip_mask) == 0);
++    }
++    if (culled[0] && Rasterizer::ZSlopeExpected())
++    {
++      OutputVertexData v[3] = {*culled[0], *culled[1], *culled[2]};
++      for (OutputVertexData& c : v)
++        Clipper::PerspectiveDivide(&c);
++      Rasterizer::UpdateZSlope(&v[0], &v[1], &v[2], bpmem.scissorOffset.x * 2, bpmem.scissorOffset.y * 2);
++    }
++  };
++
++  if (split)
++  {
++    const std::function<void(Worker&, u32)> chunk = [&](Worker& worker, u32 n) {
++      draw(worker, n * Helper::CHUNK, std::min(triangles, (n + 1) * Helper::CHUNK));
++    };
++    help->Run(job, (triangles + Helper::CHUNK - 1) / Helper::CHUNK, chunk);
++  }
++  else
++  {
++    draw(s_workers[0], 0, triangles);
++  }
++}
++}  // namespace
++
++// Batches, clears and pictures are handed to a second thread, which does them in the same order while this one goes
++// on reading commands. Only for the FPGA. DOLPHIN_ONE_THREAD=1 does without.
++namespace RenderThread
++{
++u64 g_full_us = 0, g_drain_us = 0, g_idle_us = 0, g_helped = 0;
++
++struct Job
++{
++  enum Kind
++  {
++    DRAW,
++    CLEAR,
++    PICTURE,
++    COPY_DEPTH
++  } kind;
++  PortableVertexDeclaration vdec;
++  InputVertexData defaults;
++  std::vector<u8> data;
++  std::vector<u16> indices;
++  u32 batch;
++  s32 box[4];
++  u32 color, depth;
++  bool color_on, depth_on;
++};
++static Job s_jobs[Rasterizer::JOBS];
++static std::atomic<u32> s_head{0}, s_tail{0};  // to do: from head up to tail
++static std::atomic<bool> s_theirs{false};      // the graphics thread uses the lists itself
++static std::atomic<bool> s_pumping{false}, s_asleep{false};
++static std::mutex s_lock;
++static std::condition_variable s_wake;
++static Helper s_helper;
++
++using Clock = std::chrono::steady_clock;
++static u64 Since(Clock::time_point start)
++{
++  return u64(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count());
++}
++
++static void Do(u32 number)
++{
++  Job& job = s_jobs[number];
++  switch (job.kind)
++  {
++  case Job::DRAW:
++    Rasterizer::BeginJob(number);
++    DrawBatch({job.vdec, job.data.data(), job.indices.data(), u32(job.indices.size()), job.batch, job.defaults, true,
++               false, {}},
++              &s_helper, number);
++    Rasterizer::EndJob();
++    break;
++  case Job::CLEAR:
++    Rasterizer::DoClear(job.box[0], job.box[1], job.box[2], job.box[3], job.color, job.depth, job.color_on,
++                        job.depth_on);
++    break;
++  case Job::PICTURE:
++    Rasterizer::DoPicture(job.box[0], job.box[1], job.box[2], job.box[3]);
++    break;
++  case Job::COPY_DEPTH:
++    Rasterizer::DoCopyDepth(job.color, job.depth, job.box[0], job.box[1]);
++    break;
++  }
++}
++
++static void Loop()
++{
++  Clipper::Init();
++  while (true)
++  {
++    u32 head = s_head.load();
++    if (head != s_tail.load())
++    {
++      Do(head % Rasterizer::JOBS);
++      s_head.store(head + 1);
 +      continue;
 +    }
-+    for (u32 j = 0; j < 3; ++j)
-+      complete(indices[i + j], *v[j]);
-+    Clipper::ProcessVisibleTriangle(
-+        &v[0]->out, &v[1]->out, &v[2]->out, backface,
-+        (v[0]->clip_mask | v[1]->clip_mask | v[2]->clip_mask) == 0);
++    const auto start = Clock::now();
++    // Nothing to do. Lists may still have to be started one after the other.
++    bool more = false;
++    s_pumping.store(true);
++    if (!s_theirs.load())
++      more = Rasterizer::PumpFpga();
++    s_pumping.store(false);
++    if (more)
++    {
++      for (int i = 0; i < 20 && s_tail.load() == head; ++i)
++        std::this_thread::yield();
++    }
++    else
++    {
++      // Work often comes at once, so look a little longer before going to sleep.
++      // (not while the graphics thread does the drawing itself)
++      for (int i = 0; i < 200 && s_tail.load() == head && !s_theirs.load(); ++i)
++        std::this_thread::yield();
++      std::unique_lock<std::mutex> lock(s_lock);
++      s_asleep.store(true);
++      s_wake.wait_for(lock, std::chrono::milliseconds(20), [&] { return s_tail.load() != head; });
++      s_asleep.store(false);
++    }
++    g_idle_us += Since(start);
++  }
++}
++
++static bool s_use = true;  // whether to use it now (graphics thread only)
++static void Help();
++
++static bool Exists()
++{
++  static const bool exists = [] {
++    if (std::getenv("DOLPHIN_ONE_THREAD") || std::thread::hardware_concurrency() < 2 || !Rasterizer::UsesFpga())
++      return false;
++    if (!std::getenv("DOLPHIN_IDLE_SPIN"))
++    {
++      Fifo::g_gpu_idle_hook = [] {
++        if (!s_use)
++          return false;
++        Help();
++        return true;
++      };
++    }
++    std::thread(Loop).detach();  // never ends: the process may exit at any time
++    return true;
++  }();
++  return exists;
++}
++
++bool Active()
++{
++  return Exists() && s_use;
++}
++
++static u32 NextNumber()
++{
++  return s_tail.load() % Rasterizer::JOBS;
++}
++
++static void Help()
++{
++  if (s_helper.Help())
++    ++g_helped;
++  else
++    std::this_thread::yield();
++}
++
++static Job& NextJob()
++{
++  if (s_tail.load() - s_head.load() >= Rasterizer::JOBS)
++  {
++    const auto start = Clock::now();
++    while (s_tail.load() - s_head.load() >= Rasterizer::JOBS)
++      Help();
++    g_full_us += Since(start);
++  }
++  return s_jobs[NextNumber()];
++}
++
++static void Push()
++{
++  s_theirs.store(false);
++  s_tail.fetch_add(1);
++  if (s_asleep.load())
++  {
++    std::lock_guard<std::mutex> lock(s_lock);
++    s_wake.notify_one();
++  }
++}
++
++void Drain()
++{
++  if (!Exists() || s_theirs.load())
++    return;
++  const auto start = Clock::now();
++  while (s_head.load() != s_tail.load())
++    Help();
++  s_theirs.store(true);
++  while (s_pumping.load())
++    std::this_thread::yield();
++  g_drain_us += Since(start);
++}
++
++bool OwnsLists()
++{
++  return !Exists() || s_theirs.load();
++}
++
++// Called before each picture. Where the graphics thread is mostly waiting for the game, a third thread only takes time from
++// the game's own on two cores. DOLPHIN_DRAW_THREAD=1 always uses it, =t switches all the time as a test.
++void Choose()
++{
++  static const char* const mode = std::getenv("DOLPHIN_DRAW_THREAD");
++  static u32 pictures = 0;
++  static Clock::time_point since = Clock::now();
++  if (!Exists() || (mode && *mode == '1'))
++    return;
++  ++pictures;
++  bool use = s_use;
++  if (mode && *mode == 't')
++  {
++    use = pictures % 5 < 3;
++  }
++  else
++  {
++    const u64 us = Since(since);
++    if (pictures < 20 || us < 1000000)
++      return;
++    const u64 idle = std::exchange(Fifo::g_gpu_idle_us, 0) * 100 / us;
++    use = s_use ? idle < 50 : idle < 25;
++    pictures = 0;
++    since = Clock::now();
++  }
++  if (use == s_use)
++    return;
++  Drain();
++  s_use = use;
++  Fifo::g_two_threads.store(!use);
++  std::fprintf(stderr, "drawing thread %s\n", use ? "on" : "off");
++}
++
++void Clear(s32 left, s32 right, s32 top, s32 bottom, u32 color, u32 depth, bool color_on, bool depth_on)
++{
++  Job& job = NextJob();
++  job.kind = Job::CLEAR;
++  job.box[0] = left, job.box[1] = right, job.box[2] = top, job.box[3] = bottom;
++  job.color = color;
++  job.depth = depth;
++  job.color_on = color_on;
++  job.depth_on = depth_on;
++  Push();
++}
++
++void HelpOrYield()
++{
++  Help();
++}
++
++void CopyDepth(u32 slot, u32 number, s32 width, s32 height)
++{
++  Job& job = NextJob();
++  job.kind = Job::COPY_DEPTH;
++  job.color = slot;
++  job.depth = number;
++  job.box[0] = width, job.box[1] = height;
++  Push();
++}
++
++void Picture(s32 left, s32 top, s32 right, s32 bottom)
++{
++  Job& job = NextJob();
++  job.kind = Job::PICTURE;
++  job.box[0] = left, job.box[1] = top, job.box[2] = right, job.box[3] = bottom;
++  Push();
++}
++}  // namespace RenderThread
++
++void SWVertexLoader::DrawTriangles()
++{
++  static u32 batch = 0;
++  static const bool verify = std::getenv("DOLPHIN_SW_VERIFY") != nullptr;
++  if (++batch == 0)
++  {
++    RenderThread::Drain();
++    for (Worker& worker : s_workers)
++      worker.cache.clear();
++    batch = 1;
 +  }
 +
-+  if (culled[0] && Rasterizer::ZSlopeExpected())
++  const PortableVertexDeclaration& vdec =
++      VertexLoaderManager::GetCurrentVertexFormat()->GetVertexDeclaration();
++  const u8* const base = m_cpu_vertex_buffer.data();
++  const u32 stride = vdec.stride;
++
++  // Dolphin's own vertex loaders always produce floats and byte colours.
++  bool simple = vdec.position.enable && vdec.position.type == ComponentFormat::Float &&
++                (!vdec.posmtx.enable || vdec.posmtx.type == ComponentFormat::UByte);
++  for (const auto& format : vdec.normals)
++    simple = simple && IsFloat(format);
++  for (const auto& format : vdec.texcoords)
++    simple = simple && IsFloat(format);
++  for (const auto& format : vdec.colors)
 +  {
-+    for (OutputVertexData* v : culled)
-+      Clipper::PerspectiveDivide(v);
-+    Rasterizer::UpdateZSlope(culled[0], culled[1], culled[2], bpmem.scissorOffset.x * 2,
-+                             bpmem.scissorOffset.y * 2);
++    simple = simple && (!format.enable ||
++                        (format.type == ComponentFormat::UByte && format.components == 4));
 +  }
++
++  // Everything a vertex does not supply itself is the same for the whole batch.
++  memset(static_cast<void*>(&m_vertex), 0, sizeof(m_vertex));
++  SetFormat();
++  const InputVertexData defaults = m_vertex;
++  if (simple)
++  {
++    const auto& constants = Core::System::GetInstance().GetVertexShaderManager().constants;
++    const auto set = [](Common::Vec3& to, const auto& from) {
++      to = Common::Vec3(from[0], from[1], from[2]);
++    };
++    set(m_vertex.normal[0], constants.cached_normal);
++    set(m_vertex.normal[1], constants.cached_tangent);
++    set(m_vertex.normal[2], constants.cached_binormal);
++    DataReader src(const_cast<u8*>(base), const_cast<u8*>(base) + m_cpu_vertex_buffer.size());
++    ParseColorAttributes(&m_vertex, src, vdec);
++  }
++
++  const u16* const indices = m_cpu_index_buffer.data();
++  const u32 count = m_index_generator.GetIndexLen();
 +  ADDSTAT(g_stats.this_frame.num_vertices_loaded, count);
++  if (simple && !verify && RenderThread::Active())
++  {
++    u32 vertices = 0;
++    for (u32 i = 0; i < count; ++i)
++      vertices = std::max<u32>(vertices, indices[i] + 1u);
++    RenderThread::Job& job = RenderThread::NextJob();
++    job.kind = RenderThread::Job::DRAW;
++    job.vdec = vdec;
++    job.defaults = m_vertex;
++    job.data.assign(base, base + size_t(vertices) * stride);
++    job.indices.assign(indices, indices + count);
++    job.batch = batch;
++    Rasterizer::SaveState(RenderThread::NextNumber());
++    RenderThread::Push();
++    return;
++  }
++  RenderThread::Drain();
++  Rasterizer::GraphicsThreadDraws();
++  const auto parse = [&](u32 index) {
++    m_vertex = defaults;
++    ParseVertex(vdec, index);
++    return m_vertex;
++  };
++  DrawBatch({vdec, base, indices, count, batch, m_vertex, simple, verify, parse}, nullptr, 0);
 +}
 diff --git a/Source/Core/VideoBackends/Software/SWVertexLoader.h b/Source/Core/VideoBackends/Software/SWVertexLoader.h
 index 604e18d..2ad99eb 100644
@@ -9598,7 +11543,7 @@ index 604e18d..2ad99eb 100644
    SetupUnit m_setup_unit;
  };
 diff --git a/Source/Core/VideoBackends/Software/SWmain.cpp b/Source/Core/VideoBackends/Software/SWmain.cpp
-index 66c96f5..7310126 100644
+index 66c96f5..4534186 100644
 --- a/Source/Core/VideoBackends/Software/SWmain.cpp
 +++ b/Source/Core/VideoBackends/Software/SWmain.cpp
 @@ -3,6 +3,9 @@
@@ -9717,30 +11662,42 @@ index 66c96f5..7310126 100644
  bool VideoSoftware::Initialize(const WindowSystemInfo& wsi)
  {
    std::unique_ptr<SWOGLWindow> window = SWOGLWindow::Create(wsi);
-@@ -97,6 +185,8 @@ bool VideoSoftware::Initialize(const WindowSystemInfo& wsi)
+@@ -97,6 +185,9 @@ bool VideoSoftware::Initialize(const WindowSystemInfo& wsi)
  
    Clipper::Init();
    Rasterizer::Init();
 +  if (Rasterizer::HasBackground())
 +    ShowInBackground(window.get());
++  Rasterizer::UseFpgaCopies();
  
    return InitializeShared(std::make_unique<SWGfx>(std::move(window)),
                            std::make_unique<SWVertexLoader>(), std::make_unique<PerfQuery>(),
-@@ -106,6 +196,9 @@ bool VideoSoftware::Initialize(const WindowSystemInfo& wsi)
+@@ -106,6 +197,11 @@ bool VideoSoftware::Initialize(const WindowSystemInfo& wsi)
  
  void VideoSoftware::Shutdown()
  {
 +  Rasterizer::Sync();
++  AsyncPicture::s_copy_texture = nullptr;
++  AsyncPicture::s_finish_copies = nullptr;
 +  AsyncPicture::s_copy = nullptr;
 +  AsyncPicture::s_show = nullptr;
    ShutdownShared();
  }
  }  // namespace SW
 diff --git a/Source/Core/VideoBackends/Software/TextureEncoder.cpp b/Source/Core/VideoBackends/Software/TextureEncoder.cpp
-index 8e19492..590c651 100644
+index 8e19492..44eccf8 100644
 --- a/Source/Core/VideoBackends/Software/TextureEncoder.cpp
 +++ b/Source/Core/VideoBackends/Software/TextureEncoder.cpp
-@@ -9,6 +9,7 @@
+@@ -3,12 +3,16 @@
+ 
+ #include "VideoBackends/Software/TextureEncoder.h"
+ 
++#include <cstdio>
++#include <cstdlib>
++#include "Common/Hash.h"
+ #include "Common/Align.h"
+ #include "Common/Assert.h"
+ #include "Common/CommonTypes.h"
  #include "Common/MsgHandler.h"
  #include "Common/Swap.h"
  
@@ -9748,18 +11705,22 @@ index 8e19492..590c651 100644
  #include "VideoBackends/Software/SWEfbInterface.h"
  #include "VideoBackends/Software/SWTexture.h"
  
-@@ -1479,6 +1480,10 @@ void Encode(AbstractStagingTexture* dst, const EFBCopyParams& params, u32 native
+@@ -1479,6 +1483,14 @@ void Encode(AbstractStagingTexture* dst, const EFBCopyParams& params, u32 native
              const MathUtil::Rectangle<int>& src_rect, bool scale_by_half, float y_scale,
              float gamma)
  {
 +  if (params.copy_format == EFBCopyFormat::XFB)
 +    Rasterizer::SyncForPicture(src_rect.top, src_rect.bottom);
 +  else
++  {
++    Rasterizer::LogCopy(u32(params.copy_format), u32(params.efb_format), src_rect.left, src_rect.top, src_rect.right,
++                        src_rect.bottom, scale_by_half);
 +    Rasterizer::Sync();
++  }
    // HACK: Override the memory stride for this staging texture with new copy stride.
    // This is required because the texture encoder assumes that we're writing directly to memory,
    // and each row is tightly packed with no padding, whereas our encoding abstract texture has
-@@ -1488,7 +1493,7 @@ void Encode(AbstractStagingTexture* dst, const EFBCopyParams& params, u32 native
+@@ -1488,13 +1500,34 @@ void Encode(AbstractStagingTexture* dst, const EFBCopyParams& params, u32 native
  
    if (params.copy_format == EFBCopyFormat::XFB)
    {
@@ -9768,11 +11729,98 @@ index 8e19492..590c651 100644
                              y_scale, gamma);
    }
    else
+   {
+     EncodeEfbCopy(reinterpret_cast<u8*>(dst->GetMappedPointer()), params, native_width,
+                   bytes_per_row, num_blocks_y, memory_stride, src_rect, scale_by_half);
++    static const int every = std::getenv("DOLPHIN_COPY_HASH") ? std::atoi(std::getenv("DOLPHIN_COPY_HASH")) : 0;
++    static u32 number = 0;
++    if (every > 0)
++    {
++      const u8* const out = reinterpret_cast<const u8*>(dst->GetMappedPointer());
++      const u32 size = memory_stride * num_blocks_y;
++      std::fprintf(stderr, "COPYHASH %u %016llx depth %d format %u %ux%u\n", number,
++                   (unsigned long long)Common::GetHash64(out, size, 0), int(params.depth), u32(params.copy_format),
++                   native_width, num_blocks_y);
++      if (number % u32(every) == 0)
++      {
++        char name[64];
++        std::snprintf(name, sizeof name, "/tmp/dt/copy_%u.bin", number);
++        if (FILE* const f = std::fopen(name, "wb"))
++        {
++          std::fwrite(out, 1, size, f);
++          std::fclose(f);
++        }
++      }
++      ++number;
++    }
+   }
+ }
+ }  // namespace TextureEncoder
 diff --git a/Source/Core/VideoBackends/Software/TransformUnit.cpp b/Source/Core/VideoBackends/Software/TransformUnit.cpp
-index 69675e2..e7bdbf6 100644
+index 69675e2..4ecd12b 100644
 --- a/Source/Core/VideoBackends/Software/TransformUnit.cpp
 +++ b/Source/Core/VideoBackends/Software/TransformUnit.cpp
-@@ -313,10 +313,72 @@ static void LightAlpha(const Vec3& pos, const Vec3& normal, u8 lightNum, const L
+@@ -6,6 +6,7 @@
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
++#include <cstdlib>
+ #include <cstring>
+ 
+ #include "Common/Assert.h"
+@@ -19,6 +20,11 @@
+ 
+ #include "VideoCommon/BPMemory.h"
+ #include "VideoCommon/XFMemory.h"
++#include "VideoBackends/Software/Rasterizer.h"
++
++// The thread that draws may be behind the one that reads the commands, so it has its own copy of the state.
++#define bpmem (*Rasterizer::g_bp)
++#define xfmem (*Rasterizer::g_xf)
+ 
+ namespace TransformUnit
+ {
+@@ -261,12 +267,30 @@ static float CalculateLightAttn(const LightPointer* light, Vec3* _ldir, const Ve
+   return attn;
+ }
+ 
++// Whether the light adds exactly nothing. The angle must be past 90 degrees by more than any rounding.
++static bool AddsNothing(const LightPointer* light, const Vec3& ldir, const Vec3& normal, const LitChannel& chan)
++{
++  static const bool off = std::getenv("DOLPHIN_ALL_LIGHTS") != nullptr;
++  if (off)
++    return false;
++  u32 color;
++  std::memcpy(&color, light->color, 4);
++  if (color == 0)
++    return true;
++  if (chan.diffusefunc != DiffuseFunc::Clamp)
++    return false;
++  const float x = ldir.x * normal.x, y = ldir.y * normal.y, z = ldir.z * normal.z;
++  return x + y + z < -1e-5f * (std::abs(x) + std::abs(y) + std::abs(z));
++}
++
+ static void LightColor(const Vec3& pos, const Vec3& normal, u8 lightNum, const LitChannel& chan,
+                        Vec3& lightCol)
+ {
+   const LightPointer* light = (const LightPointer*)&xfmem.lights[lightNum];
+ 
+   Vec3 ldir = light->pos - pos;
++  if (AddsNothing(light, ldir, normal, chan))
++    return;
+   float attn = CalculateLightAttn(light, &ldir, normal, chan);
+ 
+   float difAttn = ldir.Dot(normal);
+@@ -293,6 +317,8 @@ static void LightAlpha(const Vec3& pos, const Vec3& normal, u8 lightNum, const L
+   const LightPointer* light = (const LightPointer*)&xfmem.lights[lightNum];
+ 
+   Vec3 ldir = light->pos - pos;
++  if (AddsNothing(light, ldir, normal, chan))
++    return;
+   float attn = CalculateLightAttn(light, &ldir, normal, chan);
+ 
+   float difAttn = ldir.Dot(normal);
+@@ -313,10 +339,74 @@ static void LightAlpha(const Vec3& pos, const Vec3& normal, u8 lightNum, const L
    }
  }
  
@@ -9817,6 +11865,8 @@ index 69675e2..e7bdbf6 100644
 +{
 +  const LightPointer* light = (const LightPointer*)&xfmem.lights[lightNum];
 +  Vec3 ldir = light->pos - pos;
++  if (AddsNothing(light, ldir, normal, chan))
++    return;
 +  const float attn = CalculateLightAttn(light, &ldir, normal, chan);
 +  if (chan.diffusefunc == DiffuseFunc::None)
 +  {
@@ -9847,7 +11897,7 @@ index 69675e2..e7bdbf6 100644
      // abgr
      std::array<u8, 4> matcolor;
      std::array<u8, 4> chancolor;
-@@ -348,7 +410,11 @@ void TransformColor(const InputVertexData* src, OutputVertexData* dst)
+@@ -348,7 +438,11 @@ void TransformColor(const InputVertexData* src, OutputVertexData* dst)
        u8 mask = colorchan.GetFullLightMask();
        for (int i = 0; i < 8; ++i)
        {
@@ -9860,7 +11910,7 @@ index 69675e2..e7bdbf6 100644
            LightColor(dst->mvPosition, dst->normal[0], i, colorchan, lightCol);
        }
  
-@@ -374,12 +440,14 @@ void TransformColor(const InputVertexData* src, OutputVertexData* dst)
+@@ -374,12 +468,14 @@ void TransformColor(const InputVertexData* src, OutputVertexData* dst)
      if (xfmem.alpha[chan].enablelighting)
      {
        float lightCol;
@@ -9923,10 +11973,10 @@ index 3abd535..fdf5dc0 100644
  
 diff --git a/Source/Core/VideoCommon/AsyncPicture.h b/Source/Core/VideoCommon/AsyncPicture.h
 new file mode 100644
-index 0000000..5992c6b
+index 0000000..2456c27
 --- /dev/null
 +++ b/Source/Core/VideoCommon/AsyncPicture.h
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,25 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +// MiSTer port: lets a backend finish and show pictures in the background, while the game goes on.
 +
@@ -9945,9 +11995,15 @@ index 0000000..5992c6b
 +    s_copy;
 +// Shows a picture in memory. Returns whether that has been taken care of.
 +inline std::function<bool(u32 address, u32 width, u32 height, u32 stride)> s_show;
++// Copies part of the EFB for use as a texture. Returns whether that has been taken care of; the copy may then reach the
++// game's memory later, but not later than the next call of s_finish_copies.
++inline bool (*s_copy_texture)(u32 address, u32 stride, const MathUtil::Rectangle<int>& rect, u32 copy_format,
++                              u32 pixel_format, bool half) = nullptr;
++// The game is about to be told that drawing is done: everything copied has to be in its memory.
++inline void (*s_finish_copies)() = nullptr;
 +}  // namespace AsyncPicture
 diff --git a/Source/Core/VideoCommon/BPStructs.cpp b/Source/Core/VideoCommon/BPStructs.cpp
-index 1bcfb84..19ec6dc 100644
+index 1bcfb84..75bcee4 100644
 --- a/Source/Core/VideoCommon/BPStructs.cpp
 +++ b/Source/Core/VideoCommon/BPStructs.cpp
 @@ -20,10 +20,12 @@
@@ -9963,13 +12019,51 @@ index 1bcfb84..19ec6dc 100644
  #include "VideoCommon/FramebufferManager.h"
  #include "VideoCommon/GeometryShaderManager.h"
  #include "VideoCommon/OpcodeDecoding.h"
-@@ -323,8 +325,11 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager&
+@@ -182,7 +184,11 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager&
+     {
+     case 0x02:
+     {
+-      INCSTAT(g_stats.this_frame.num_draw_done);
++    if (AsyncPicture::s_finish_copies)
++      AsyncPicture::s_finish_copies();
++    if (g_gpu_event_log)
++      g_gpu_event_log("draw done");
++    INCSTAT(g_stats.this_frame.num_draw_done);
+       g_texture_cache->FlushEFBCopies();
+       g_texture_cache->FlushStaleBinds();
+       g_framebuffer_manager->InvalidatePeekCache(false);
+@@ -201,6 +207,10 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager&
+     return;
+   case BPMEM_PE_TOKEN_ID:  // Pixel Engine Token ID
+   {
++    if (AsyncPicture::s_finish_copies)
++      AsyncPicture::s_finish_copies();
++    if (g_gpu_event_log)
++      g_gpu_event_log("token");
+     INCSTAT(g_stats.this_frame.num_token);
+     g_texture_cache->FlushEFBCopies();
+     g_texture_cache->FlushStaleBinds();
+@@ -217,6 +227,10 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager&
+   }
+   case BPMEM_PE_TOKEN_INT_ID:  // Pixel Engine Interrupt Token ID
+   {
++    if (AsyncPicture::s_finish_copies)
++      AsyncPicture::s_finish_copies();
++    if (g_gpu_event_log)
++      g_gpu_event_log("token interrupt");
+     INCSTAT(g_stats.this_frame.num_token_int);
+     g_texture_cache->FlushEFBCopies();
+     g_texture_cache->FlushStaleBinds();
+@@ -323,8 +337,14 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager&
          framebuffer_copy_data.half_scale = PE_copy.half_scale;
          framebuffer_copy_data.y_scale = 1.0;
          framebuffer_copy_data.copy_height = copy_height;
 -        auto resolved_data = g_texture_cache->ResolveFramebufferCopyData(framebuffer_copy_data);
 -        g_texture_cache->CopyRenderTargetToTexture(std::ref(resolved_data));
-+        if (!FrameSkip::s_skipping)
++        if (!FrameSkip::s_skipping &&
++            !(AsyncPicture::s_copy_texture &&
++              AsyncPicture::s_copy_texture(destAddr, destStride, srcRect, u32(PE_copy.tp_realFormat()),
++                                           u32(bpmem.zcontrol.pixel_format.Value()), PE_copy.half_scale)))
 +        {
 +          auto resolved_data = g_texture_cache->ResolveFramebufferCopyData(framebuffer_copy_data);
 +          g_texture_cache->CopyRenderTargetToTexture(std::ref(resolved_data));
@@ -9977,7 +12071,7 @@ index 1bcfb84..19ec6dc 100644
        }
        else
        {
-@@ -354,9 +359,13 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager&
+@@ -354,9 +374,13 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager&
          framebuffer_copy_data.half_scale = false;
          framebuffer_copy_data.y_scale = yScale;
          framebuffer_copy_data.copy_height = height;
@@ -9994,15 +12088,19 @@ index 1bcfb84..19ec6dc 100644
  
          auto& system = Core::System::GetInstance();
  
-@@ -434,6 +443,7 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager&
+@@ -432,8 +456,11 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager&
+         (1 << bpmem.tmem_config.tlut_dest.tmem_line_count.NumBits()) * TMEM_LINE_SIZE;
+     static_assert(MAX_LOADABLE_TMEM_ADDR + MAX_TMEM_LINE_COUNT < TMEM_SIZE);
  
++    if (AsyncPicture::s_finish_copies)
++      AsyncPicture::s_finish_copies();
      auto& memory = system.GetMemory();
      memory.CopyFromEmu(s_tex_mem.data() + tmem_addr, addr, tmem_transfer_count);
 +    ++g_texture_epoch;
  
      if (OpcodeDecoder::g_record_fifo_data)
        system.GetFifoRecorder().UseMemory(addr, tmem_transfer_count, MemoryUpdate::Type::TMEM);
-@@ -545,6 +555,7 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager&
+@@ -545,6 +572,7 @@ static void BPWritten(PixelShaderManager& pixel_shader_manager, XFStateManager&
      return;
    case BPMEM_TEXINVALIDATE:
      TMEM::Invalidate(bp.newvalue);
@@ -10010,6 +12108,217 @@ index 1bcfb84..19ec6dc 100644
      return;
  
    case BPMEM_ZCOMPARE:  // Set the Z-Compare and EFB pixel format
+diff --git a/Source/Core/VideoCommon/CommandProcessor.cpp b/Source/Core/VideoCommon/CommandProcessor.cpp
+index 1dbf466..4538833 100644
+--- a/Source/Core/VideoCommon/CommandProcessor.cpp
++++ b/Source/Core/VideoCommon/CommandProcessor.cpp
+@@ -15,6 +15,7 @@
+ #include "Core/CoreTiming.h"
+ #include "Core/HW/GPFifo.h"
+ #include "Core/HW/MMIO.h"
++#include "Core/HW/Memmap.h"
+ #include "Core/HW/ProcessorInterface.h"
+ #include "Core/PowerPC/PowerPC.h"
+ #include "Core/System.h"
+@@ -336,6 +337,39 @@ void CommandProcessorManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
+   mmio->Register(base | FIFO_READ_POINTER_HI, fifo_read_hi_r, fifo_read_hi_w);
+ }
+ 
++bool CommandProcessorManager::FastBurst(const u8* data)
++{
++  static auto& pi = m_system.GetProcessorInterface();
++  static auto& fifo_manager = m_system.GetFifo();
++  static auto& memory = m_system.GetMemory();
++  constexpr auto relaxed = std::memory_order_relaxed;
++  constexpr u32 SIZE = GPFifo::GATHER_PIPE_SIZE;
++  const u32 to = pi.m_fifo_cpu_write_pointer;
++  if (!m_cp_ctrl_reg.GPLinkEnable || !m_cp_ctrl_reg.GPReadEnable || to > 0x01800000 - SIZE)
++    return false;
++  // Close to one of the limits, or with a breakpoint, there may be interrupts to raise or take back.
++  const u32 distance = m_fifo.CPReadWriteDistance.load(relaxed);
++  const bool low = distance < m_fifo.CPLoWatermark;
++  if (distance > m_fifo.CPHiWatermark || m_fifo.bFF_HiWatermark.load(relaxed) ||
++      low != (m_fifo.bFF_LoWatermark.load(relaxed) != 0) || (low && m_fifo.bFF_LoWatermarkInt.load(relaxed)) ||
++      m_fifo.bFF_Breakpoint.load(relaxed) || m_interrupt_set.IsSetRelaxed())
++  {
++    return false;
++  }
++  std::memcpy(memory.GetRAM() + to, data, SIZE);
++
++  const u32 write = m_fifo.CPWritePointer.load(relaxed);
++  const u32 base = m_fifo.CPBase.load(relaxed), end = m_fifo.CPEnd.load(relaxed);
++  const u32 next = write == end ? base : write + SIZE;
++  m_fifo.CPWritePointer.store(next, relaxed);
++  pi.m_fifo_cpu_write_pointer = next;
++  pi.m_fifo_cpu_base = base;
++  pi.m_fifo_cpu_end = end;
++  m_fifo.CPReadWriteDistance.fetch_add(SIZE, std::memory_order_seq_cst);
++  fifo_manager.RunGpuAfterBurst();
++  return true;
++}
++
+ void CommandProcessorManager::GatherPipeBursted()
+ {
+   SetCPStatusFromCPU();
+diff --git a/Source/Core/VideoCommon/CommandProcessor.h b/Source/Core/VideoCommon/CommandProcessor.h
+index 976592c..08a266d 100644
+--- a/Source/Core/VideoCommon/CommandProcessor.h
++++ b/Source/Core/VideoCommon/CommandProcessor.h
+@@ -172,6 +172,8 @@ public:
+   void SetCPStatusFromGPU();
+   void SetCPStatusFromCPU();
+   void GatherPipeBursted();
++  // MiSTer port: 32 bytes from the translated code's pipe straight to a linked FIFO. Returns false if that is not possible.
++  bool FastBurst(const u8* data);
+   void UpdateInterrupts(u64 userdata);
+   void UpdateInterruptsFromVideoBackend(u64 userdata);
+ 
+diff --git a/Source/Core/VideoCommon/Fifo.cpp b/Source/Core/VideoCommon/Fifo.cpp
+index d396d31..6d3e4f5 100644
+--- a/Source/Core/VideoCommon/Fifo.cpp
++++ b/Source/Core/VideoCommon/Fifo.cpp
+@@ -3,7 +3,9 @@
+ 
+ #include "VideoCommon/Fifo.h"
+ 
++#include <cstdlib>
+ #include <atomic>
++#include <chrono>
+ #include <cstring>
+ 
+ #include "Common/Assert.h"
+@@ -34,6 +36,11 @@
+ 
+ namespace Fifo
+ {
++bool (*g_gpu_loop_hook)() = nullptr;
++bool (*g_gpu_idle_hook)() = nullptr;
++u64 g_gpu_idle_us = 0;
++std::atomic<bool> g_two_threads{false};
++u64 g_flushes = 0, g_flush_us = 0, g_flush_slept = 0, g_flush_working = 0;
+ static constexpr int GPU_TIME_SLOT_SIZE = 1000;
+ 
+ FifoManager::FifoManager(Core::System& system) : m_system{system}
+@@ -294,6 +301,8 @@ void FifoManager::RunGpuLoop()
+ {
+   m_gpu_mainloop.Run(
+       [this] {
++        if (g_gpu_loop_hook && g_gpu_loop_hook())
++          m_gpu_mainloop.Wakeup();
+         // Run events from the CPU thread.
+         AsyncRequests::GetInstance()->PullEvents();
+ 
+@@ -320,6 +329,17 @@ void FifoManager::RunGpuLoop()
+           auto& fifo = command_processor.GetFifo();
+           command_processor.SetCPStatusFromGPU();
+ 
++          static std::chrono::steady_clock::time_point idle_since;
++          static bool idle = false;
++          if (const bool nothing = fifo.CPReadWriteDistance.load(std::memory_order_relaxed) == 0; nothing != idle)
++          {
++            const auto now = std::chrono::steady_clock::now();
++            if (idle)
++              g_gpu_idle_us += std::chrono::duration_cast<std::chrono::microseconds>(now - idle_since).count();
++            idle = nothing;
++            idle_since = now;
++          }
++
+           // check if we are able to run this buffer
+           while (!command_processor.IsInterruptWaiting() &&
+                  fifo.bFF_GPReadEnable.load(std::memory_order_relaxed) &&
+@@ -390,6 +410,12 @@ void FifoManager::RunGpuLoop()
+           // Make sure VertexManager finishes drawing any primitives it has stored in it's buffer.
+           g_vertex_manager->Flush();
+           g_framebuffer_manager->RefreshPeekCache();
++          // Looking again at once would only take the shared cache lines away from the CPU thread.
++          if (!g_gpu_idle_hook || !g_gpu_idle_hook())
++          {
++            for (int i = 0; i < 400; ++i)
++              __asm__ volatile("nop");
++          }
+         }
+       },
+       100);
+@@ -400,7 +426,28 @@ void FifoManager::FlushGpu()
+   if (!m_system.IsDualCoreMode() || m_use_deterministic_gpu_thread)
+     return;
+ 
+-  m_gpu_mainloop.Wait();
++  if (m_gpu_mainloop.IsDone())
++    return;
++  static const bool no_spin = std::getenv("DOLPHIN_NO_SPIN") != nullptr;
++  using Clock = std::chrono::steady_clock;
++  const auto start = Clock::now();
++  const auto since = [&] { return u64(std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count()); };
++  ++g_flushes;
++  g_flush_working += m_system.GetCommandProcessor().GetFifo().CPReadWriteDistance.load(std::memory_order_relaxed) != 0;
++  if (!no_spin && g_two_threads.load(std::memory_order_relaxed))
++  {
++    while (!m_gpu_mainloop.IsDone() && since() < 2000)
++    {
++      for (int i = 0; i < 100; ++i)
++        __asm__ volatile("nop");
++    }
++  }
++  if (!m_gpu_mainloop.IsDone())
++  {
++    ++g_flush_slept;
++    m_gpu_mainloop.Wait();
++  }
++  g_flush_us += since();
+ }
+ 
+ void FifoManager::GpuMaySleep()
+@@ -439,6 +486,15 @@ void FifoManager::RunGpu()
+   }
+ }
+ 
++void FifoManager::RunGpuAfterBurst()
++{
++  static const bool is_dual_core = m_system.IsDualCoreMode();
++  if (is_dual_core && !m_use_deterministic_gpu_thread && !m_config_sync_gpu)
++    m_gpu_mainloop.WakeupAfterFence();
++  else
++    RunGpu();
++}
++
+ int FifoManager::RunGpuOnCpu(int ticks)
+ {
+   auto& command_processor = m_system.GetCommandProcessor();
+diff --git a/Source/Core/VideoCommon/Fifo.h b/Source/Core/VideoCommon/Fifo.h
+index 2afa110..f1d15e4 100644
+--- a/Source/Core/VideoCommon/Fifo.h
++++ b/Source/Core/VideoCommon/Fifo.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <atomic>
+ #include <cstddef>
+ #include <optional>
+@@ -26,6 +27,13 @@ struct EventType;
+ 
+ namespace Fifo
+ {
++// Called on every turn of the graphics thread's loop, when set. True means: come back soon, do not sleep.
++extern bool (*g_gpu_loop_hook)();
++extern std::atomic<bool> g_two_threads;  // no third thread wants a core
++extern u64 g_flushes, g_flush_us, g_flush_slept, g_flush_working;  // waits of the CPU thread for the graphics thread
++extern bool (*g_gpu_idle_hook)();  // called when the graphics thread has nothing to do; false: it did not use the time
++extern u64 g_gpu_idle_us;  // time the graphics thread found nothing to do (graphics thread only)
++
+ // Used for diagnostics.
+ enum class SyncGPUReason
+ {
+@@ -70,6 +78,7 @@ public:
+ 
+   void FlushGpu();
+   void RunGpu();
++  void RunGpuAfterBurst();  // MiSTer port: straight after CPReadWriteDistance has gone up
+   void GpuMaySleep();
+   void RunGpuLoop();
+   void ExitGpuLoop();
 diff --git a/Source/Core/VideoCommon/FrameSkip.h b/Source/Core/VideoCommon/FrameSkip.h
 new file mode 100644
 index 0000000..b4a47aa
@@ -10171,15 +12480,16 @@ index b84fceb..1513a77 100644
  
    // Stitch any VRAM copies into the new RAM copy.
 diff --git a/Source/Core/VideoCommon/TextureDecoder.h b/Source/Core/VideoCommon/TextureDecoder.h
-index e55c919..9c7041a 100644
+index e55c919..acc811c 100644
 --- a/Source/Core/VideoCommon/TextureDecoder.h
 +++ b/Source/Core/VideoCommon/TextureDecoder.h
-@@ -175,6 +175,9 @@ static inline bool CanReinterpretTextureOnGPU(TextureFormat from_format, Texture
+@@ -175,6 +175,10 @@ static inline bool CanReinterpretTextureOnGPU(TextureFormat from_format, Texture
    }
  }
  
 +// Changes whenever the game says texture memory or palettes may have changed.
 +inline u32 g_texture_epoch = 1;
++inline void (*g_gpu_event_log)(const char* what) = nullptr;
 +
  inline std::span<u8> TexDecoder_GetTmemSpan(size_t offset = 0)
  {

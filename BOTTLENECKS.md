@@ -1,0 +1,83 @@
+# Where the time goes (23 December 2026)
+
+Measured on a MiSTer at its normal 800 MHz, low resolution mode, frame skip 1, sound off. Speeds are percent of a real
+GameCube. "Heavy part" is the last 20 seconds of a 125 second run of Luigi's Mansion from a cold start (about 28 % now); the
+Animal Crossing figures leave out the first report (the loading screen). One run differs from the next by up to about 4 %, so smaller
+differences than that mean nothing unless several runs agree.
+
+## Result
+
+| | before | now | change |
+|---|---|---|---|
+| Luigi's Mansion, heavy part | 21.5 | 28.8 (3 runs: 29.7, 27.2, 29.4) | +34 % |
+| Animal Crossing | 24.7 | 30.3 to 31.4 | about +25 % |
+
+"Before" for Luigi's Mansion already has the depth correction below in it.
+
+## A correction to older figures
+
+Earlier builds gave Luigi's Mansion old depth copies: only 3 of 537 copies differed from each other, where 203 of 514 should have.
+Its older pictures were therefore not fully right, and "identical to the last build" did not show it. New reference pictures were
+made after the fix (137 for Luigi's Mansion, 43 for Animal Crossing).
+
+## Luigi's Mansion
+
+The game copies the depth picture about 4 times a second in the heavy part, and uses it as a texture at once.
+
+| share of the time, heavy part | ARM makes the copy | FPGA makes it |
+|---|---|---|
+| waiting for the FPGA to finish drawing first | 12.9 % (worst 5 seconds: 15.9 %), about 39 ms a copy | 0 |
+| reading the depth back over the slow bus | 7.9 % (worst 8.3 %) | 0 |
+| putting the finished copy into the game's memory | in the above | 4.2 % |
+
+Of 20.8 %, 16.6 % was avoidable and is gone. The 4.2 % stays as long as the game's memory has to hold the copy.
+
+| heavy part: running / waiting for a processor / asleep | before | now |
+|---|---|---|
+| game's processor | 21 / 14 / 66 % | 34 / 14 / 52 % |
+| graphics commands | 78 / 16 / 6 % | 70 / 21 / 9 % |
+| drawing thread | 65 / 6 / 28 % | 58 to 80 / 9 to 12 / 7 to 9 % |
+| FPGA busy | 66 % | 57 % |
+
+**Next limit: the two processors.** The game's thread waits for the graphics threads for about half of the time, and those are ready
+to run for about 90 % of it. No single stall is left; the work is spread over positions, lighting, triangle setup, reading vertices
+and textures. More speed needs less ARM work for each triangle, or vertex work moved into the FPGA.
+
+## Animal Crossing
+
+There is no reading back at all, and the FPGA is busy only a third of the time. The game's thread runs 87 % of the time and waits for
+the graphics thread 8 to 11 %.
+
+**Next limit: the translated game code**, 76 % of the game's thread.
+
+## What each change gave
+
+| change | game | whole speed |
+|---|---|---|
+| FPGA makes the depth copies | Luigi's Mansion | +23 % |
+| Faster FPGA core (next triangle ready early, changed rows only, larger texture cache) | Luigi's Mansion | about +8 % |
+| Graphics thread helps or gives way when it has nothing to do | Luigi's Mansion | about +2 to +6 % (+6 % in 3 pairs of runs, but the runs overlap) |
+| Direct writes to the graphics pipe | Animal Crossing | +7 % |
+| Pairs of whole numbers translated | Animal Crossing | +7 % |
+| Larger table for finding translated code, near exits | Animal Crossing | about +5 %, not measured apart |
+
+Tried, correct, and no measurable gain: larger command bursts, cheaper triangle arithmetic, leaving out lights that add nothing,
+waiting actively instead of sleeping. Slower by 2 % and switched off: a shorter exit from translated code. Not kept: loading triangles
+into the FPGA two words a clock (1.3 % in the simulator).
+
+## Final check of everything together
+
+Translator self-test: 60,000 random programs, 0 differ. Pictures: 180, 0 differ. Depth copies made by the new core: 394 (139 different
+ones), 0 differ from the ARM's. Both games then ran for 15 minutes each without an error: Animal Crossing averaged 34 %, Luigi's
+Mansion's intro kept repeating its heavy part at 27 to 34 %. This build also has the drawing thread stop waiting actively while the graphics
+thread draws; the effect of that on speed was not measured apart.
+
+## The FPGA core
+
+| | installed (C) | new |
+|---|---|---|
+| logic | 14,863 ALMs (35 %) | 15,335 (37 %) |
+| memory blocks | 288 of 553 | 391 |
+| multipliers | 98 of 112 | 98 |
+| worst setup / hold slack | 0.417 / 0.254 ns | 0.548 / 0.242 ns |
+| heaviest recorded scene, simulator | 219 ms | 137 ms |

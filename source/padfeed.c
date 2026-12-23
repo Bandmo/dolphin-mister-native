@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -34,6 +35,49 @@ static void say(const char *fmt, ...)
 }
 
 static void button(const char *name, int down) { say("%s %s\n", down ? "PRESS" : "RELEASE", name); }
+
+// Loading a core restarts MiSTer's menu program, which then keeps every pad and keyboard to itself, and it still
+// does while the launcher has it paused. This borrows its open file for the device and lets the device go. (A pad
+// plugged in later is free: the paused program never gets to take it.)
+static void let_go(int fd, int num, const char *name)
+{
+  if (ioctl(fd, EVIOCGRAB, 1) == 0) { ioctl(fd, EVIOCGRAB, 0); return; }  // nobody holds it
+  char dev[32], path[300], link[64];
+  snprintf(dev, sizeof dev, "/dev/input/event%d", num);
+  DIR *procs = opendir("/proc");
+  struct dirent *p, *f;
+  while (procs && (p = readdir(procs)))
+  {
+    int pid = atoi(p->d_name);
+    if (pid <= 0) continue;
+    char comm[32] = "";
+    snprintf(path, sizeof path, "/proc/%d/comm", pid);
+    int c = open(path, O_RDONLY | O_CLOEXEC);
+    if (c < 0) continue;
+    if (read(c, comm, sizeof comm - 1) < 0) comm[0] = 0;
+    close(c);
+    if (strncmp(comm, "MiSTer", 6)) continue;
+    int pidfd = syscall(SYS_pidfd_open, pid, 0);
+    if (pidfd < 0) continue;
+    snprintf(path, sizeof path, "/proc/%d/fd", pid);
+    DIR *fds = opendir(path);
+    while (fds && (f = readdir(fds)))
+    {
+      snprintf(path, sizeof path, "/proc/%d/fd/%s", pid, f->d_name);
+      ssize_t n = readlink(path, link, sizeof link - 1);
+      if (n < 0) continue;
+      link[n] = 0;
+      if (strcmp(link, dev)) continue;
+      int copy = syscall(SYS_pidfd_getfd, pidfd, atoi(f->d_name), 0);
+      if (copy < 0) continue;
+      if (ioctl(copy, EVIOCGRAB, 0) == 0) fprintf(stderr, "INPUT %s: MiSTer's menu had it, released\n", name);
+      close(copy);
+    }
+    if (fds) closedir(fds);
+    close(pidfd);
+  }
+  if (procs) closedir(procs);
+}
 
 static void scan(void)
 {
@@ -62,6 +106,7 @@ static void scan(void)
     fprintf(stderr, "INPUT %s: %s\n", v->is_pad ? "pad" : "keyboard", name);
   }
   if (d) closedir(d);
+  for (int i = 0; i < ndevs; i++) let_go(devs[i].fd, devs[i].num, devs[i].name);
 }
 
 static void key(struct dev *v, int code, int down)

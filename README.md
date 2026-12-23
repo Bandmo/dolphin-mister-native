@@ -25,6 +25,10 @@ speeds logged in the first 95 seconds, one run each, CPU at 800 MHz, `LOWRES=1`:
 | Animal Crossing | 16% (6 to 7% once the game itself runs) | 26% (16 to 20% once the game itself runs) |
 | Luigi's Mansion | 16% | 50% (66 to 70% in the intro, 26 to 42% at the mansion) |
 
+Since then (on 23 December, not in a release yet), a faster core and less work for the ARM made the heavy part of
+Luigi's Mansion about 34% faster and Animal Crossing about 25% faster, measured without sound: see
+[`BOTTLENECKS.md`](BOTTLENECKS.md).
+
 Drawing on the FPGA makes games two to three times as fast. It does not make games playable, and on this board
 nothing will: what is left is the ARM translating the GameCube's PowerPC code, and a
 Cortex-A9 at 800 MHz is about 5 times too slow for that. Even with drawing that took no time at all,
@@ -76,7 +80,7 @@ of lit surfaces in both games. Only these two games have been looked at.
 
 What it does not do yet, so other scenes may draw wrong: smooth (bilinear) texture filtering, indirect
 textures, depth textures, logic operations, and fog range adjustment. Effects that copy the picture into
-a texture still go through the ARM.
+a texture still go through the ARM, except depth copies, which the newest core makes itself.
 
 ### ARM only (`Dolphin_GameCube`)
 
