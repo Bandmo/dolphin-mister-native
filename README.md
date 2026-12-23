@@ -17,7 +17,7 @@ MiSTer, but well below full speed, and sound is choppy because of it.
 
 ## Where it ends up, and why it stops here
 
-Release v0.3-poc, 22 December 2026, through its own launchers with sound on: the average of the game
+The build of 22 December 2026, through its own launchers with sound on: the average of the game
 speeds logged in the first 95 seconds, one run each, CPU at 800 MHz, `LOWRES=1`:
 
 | Game | ARM only | ARM + GCDraw core |
@@ -25,9 +25,10 @@ speeds logged in the first 95 seconds, one run each, CPU at 800 MHz, `LOWRES=1`:
 | Animal Crossing | 16% (6 to 7% once the game itself runs) | 26% (16 to 20% once the game itself runs) |
 | Luigi's Mansion | 16% | 50% (66 to 70% in the intro, 26 to 42% at the mansion) |
 
-Since then (on 23 December, not in a release yet), a faster core and less work for the ARM took the heavy part of
-Luigi's Mansion from about 19% to 28% and Animal Crossing from about 19% to 30%, sound on, one run each: see
-[`BOTTLENECKS.md`](BOTTLENECKS.md).
+Release v0.3-poc is newer (23 December): a faster core and less work for the ARM took the heavy part of
+Luigi's Mansion's intro from about 19% to 28% and Animal Crossing from about 19% to 30%, sound on, one run each: see
+[`BOTTLENECKS.md`](BOTTLENECKS.md). Other scenes can be much slower: past the title screen of Luigi's Mansion, one
+scene logged on 23 December ran at about 12%.
 
 Drawing on the FPGA makes games two to three times as fast. It does not make games playable, and on this board
 nothing will: what is left is the ARM translating the GameCube's PowerPC code, and a
