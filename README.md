@@ -9,30 +9,25 @@ GameCube's 3D pictures (see [`fpga/DESIGN.md`](fpga/DESIGN.md)).
 **This is a proof of concept, not a way to play GameCube games.** Games boot and run on a real
 MiSTer, but well below full speed, and sound is choppy because of it.
 
-> **Known problem in release v0.2-poc: it can freeze the MiSTer**, which then needs a power cycle.
-> - Its launchers switch the CPU from 800 MHz to 1 GHz. On our board that switch froze the MiSTer, once
->   with only the FPGA core loaded and no Dolphin running. Start games with `FAST=0` with that release.
-> - Its FPGA core can also write over memory it should not touch when it starts.
->
-> The source here no longer changes the CPU speed, and its core has the start-up fix. Do not mix its
-> core or Dolphin with those of v0.2-poc. The speeds below were measured at 1 GHz, so expect less.
+> **Do not use release v0.2-poc: it can freeze the MiSTer**, which then needs a power cycle. Its
+> launchers switch the CPU from 800 MHz to 1 GHz, and on our board that switch froze the MiSTer, once
+> with only the FPGA core loaded and no Dolphin running. Its FPGA core can also write over memory it
+> should not touch when it starts. Both are fixed from v0.3-poc on. Replace all files of v0.2-poc
+> together: its core and Dolphin do not work with the new ones.
 
 ## Where it ends up, and why it stops here
 
-Measured on 18 December 2026, the first 90 seconds from boot, both cores, 1 GHz, `LOWRES=1`:
+Release v0.3-poc, 22 December 2026, through its own launchers with sound on: the average of the game
+speeds logged in the first 95 seconds, one run each, CPU at 800 MHz, `LOWRES=1`:
 
 | Game | ARM only | ARM + GCDraw core |
 | --- | --- | --- |
-| Animal Crossing | 11% | 26% |
-| Luigi's Mansion | 25% | 52 to 55% (38% in heavier scenes) |
+| Animal Crossing | 16% (6 to 7% once the game itself runs) | 26% (16 to 20% once the game itself runs) |
+| Luigi's Mansion | 16% | 50% (66 to 70% in the intro, 26 to 42% at the mansion) |
 
-On 22 December the core gained all TEV stages and fog, so it draws much more for each picture. In
-shorter single runs the speed stayed about the same: Animal Crossing 26% (first 85 seconds), Luigi's
-Mansion 58% (first 80 seconds) and 40% (first 130 seconds, which includes the heavy mansion exterior).
-
-Drawing on the FPGA roughly doubles the speed. It does not make games playable, and on this board
-nothing will: what is left is the ARM translating the GameCube's PowerPC code, and a 1 GHz
-Cortex-A9 is about 4 to 5 times too slow for that. Even with drawing that took no time at all,
+Drawing on the FPGA makes games two to three times as fast. It does not make games playable, and on this board
+nothing will: what is left is the ARM translating the GameCube's PowerPC code, and a
+Cortex-A9 at 800 MHz is about 5 times too slow for that. Even with drawing that took no time at all,
 Animal Crossing would reach about 30%. A PowerPC built in this FPGA would run at about 100 MHz,
 slower than emulating it. Realistically this board tops out around 40 to 50% in light games.
 
